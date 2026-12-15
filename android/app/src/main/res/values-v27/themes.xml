@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Idj" parent="Base.Theme.Idj">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+    <!-- API 27+ 的电视端主题：在基础样式之上补充刘海屏 shortEdges；该属性 API 27 起才有，故单独放在 values-v27。
+         必须显式写 parent，否则资源系统会按名字把父样式推断为 Theme.Idj（浅色），并丢掉基础样式的全部 item。 -->
+    <style name="Theme.Idj.Tv" parent="Base.Theme.Idj.Tv">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>

@@ -1,0 +1,288 @@
+/* 首页 Hero：卡片（海报 + 信息两栏）+「热播速览」，以及随 Hero 配色变化的氛围光。
+ * 原版 HomeScreen.kt PosterHero：22dp 圆角、黑 18%→62% 压暗；平板 Hero 约占 64%，右侧速览补满。 */
+
+/* ---------- 氛围光：随当前 Hero 配色变化 ---------- */
+.home-glow {
+  background: radial-gradient(130% 130% at 25% -8%,
+    color-mix(in srgb, var(--c1) 22%, transparent) 0%,
+    color-mix(in srgb, var(--c0) 16%, transparent) 36%,
+    transparent 72%);
+}
+
+.home-glow.is-entering {
+  animation: home-fade-in 900ms var(--ease);
+}
+
+/* ---------- Hero 行：卡片 64% + 热播速览 36% ---------- */
+.home-hero-row {
+  display: grid;
+  grid-template-columns: minmax(0, 16fr) minmax(0, 9fr);
+  gap: var(--space-lg);
+  margin-top: var(--space-lg);
+}
+
+.home-hero-row.is-solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.home-hero {
+  display: flex;
+  gap: var(--space-xl);
+  padding: var(--space-lg);
+  border-radius: var(--radius-hero);
+  border: 1px solid var(--color-card-border);
+  background:
+    linear-gradient(100deg, var(--color-scrim-soft) 0%, var(--color-scrim) 100%),
+    radial-gradient(70% 120% at 16% 20%, color-mix(in srgb, var(--c1) 38%, transparent) 0%, transparent 70%),
+    linear-gradient(160deg, var(--c0) 0%, var(--c2) 100%);
+  box-shadow: 0 1rem 2.5rem var(--color-shadow);
+}
+
+.home-hero:has(.is-focused) {
+  border-color: var(--color-accent-line);
+}
+
+.home-hero-poster {
+  flex: none;
+  width: 16.5rem;
+}
+
+.home-hero-poster .poster-art {
+  box-shadow: 0 1rem 2rem var(--color-shadow);
+}
+
+.home-hero-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+  padding-top: 0.25rem;
+}
+
+.home-hero-kicker {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: var(--text-meta);
+  font-weight: var(--weight-heavy);
+  letter-spacing: 0.08em;
+  color: var(--color-accent-warm);
+}
+
+.home-hero-sparkle {
+  color: var(--color-accent);
+}
+
+.home-hero-title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--text-hero);
+  font-weight: var(--weight-heavy);
+  line-height: 1.2;
+}
+
+.home-hero-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  margin: 0.35rem 0;
+}
+
+.home-hero .tag {
+  background: var(--color-glass-border);
+  color: var(--color-text);
+}
+
+.home-hero-meta {
+  overflow: hidden;
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  color: color-mix(in srgb, var(--color-text) 74%, transparent);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.home-hero-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-lg);
+  margin-top: auto;
+}
+
+.home-hero-actions {
+  display: flex;
+  gap: var(--space-md);
+}
+
+/* 播放按钮内嵌进度：lime 底上用深色轨道 */
+.home-hero-play {
+  position: relative;
+}
+
+.home-hero-play .progress {
+  position: absolute;
+  inset: auto 2rem 0.55rem;
+  height: 0.3rem;
+  background: color-mix(in srgb, var(--color-on-accent) 20%, transparent);
+}
+
+.home-hero-play .progress-fill {
+  background: var(--color-on-accent);
+}
+
+/* 未聚焦时主按钮是 accentSoft 底，进度条改用 accent 色系保持可读 */
+.home-hero-play:not(.is-focused) .progress {
+  background: var(--color-glass-border);
+}
+
+.home-hero-play:not(.is-focused) .progress-fill {
+  background: var(--color-accent);
+}
+
+.home-hero-dots {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.home-hero-dot {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--color-text) 38%, transparent);
+}
+
+.home-hero-dot.is-current {
+  width: 2rem;
+  background: var(--color-accent);
+}
+
+/* 切换动画：只动 transform / opacity */
+.home-hero[data-enter='next'] .home-hero-poster,
+.home-hero[data-enter='next'] .home-hero-info,
+.home-hero-side[data-enter] .home-side-list {
+  animation: home-enter-next 420ms var(--ease);
+}
+
+.home-hero[data-enter='prev'] .home-hero-poster,
+.home-hero[data-enter='prev'] .home-hero-info {
+  animation: home-enter-prev 420ms var(--ease);
+}
+
+/* ---------- 热播速览（只展示） ---------- */
+.home-hero-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  min-width: 0;
+  padding: var(--space-lg);
+  border-radius: var(--radius-hero);
+  border: 1px dashed var(--color-card-border);
+  background: var(--color-card);
+}
+
+.home-side-header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-sm);
+}
+
+.home-side-title {
+  font-size: var(--text-body);
+  font-weight: var(--weight-bold);
+}
+
+.home-side-board {
+  font-size: var(--text-small);
+  color: var(--color-text-secondary);
+}
+
+.home-side-hint {
+  margin-left: auto;
+  font-size: var(--text-small);
+  color: var(--color-text-tertiary);
+}
+
+.home-hero-row:has(.is-focused) .home-side-hint {
+  color: var(--color-accent);
+}
+
+.home-side-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: space-evenly;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.home-side-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+}
+
+.home-side-thumb {
+  flex: none;
+  width: 3.6rem;
+  aspect-ratio: 3 / 4;
+  border-radius: var(--radius-tag);
+  border: 1px solid var(--color-card-border);
+  background:
+    radial-gradient(85% 60% at 72% 18%, color-mix(in srgb, var(--c1) 55%, transparent) 0%, transparent 70%),
+    linear-gradient(160deg, var(--c0) 0%, var(--c2) 100%);
+}
+
+.home-side-rank {
+  flex: none;
+  width: 2rem;
+  font-size: var(--text-title);
+  font-weight: var(--weight-heavy);
+  font-style: italic;
+  color: var(--color-accent-warm);
+}
+
+.home-side-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.home-side-name {
+  overflow: hidden;
+  font-size: var(--text-meta);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.home-side-meta {
+  font-size: var(--text-small);
+  color: var(--color-text-secondary);
+}
+
+@keyframes home-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes home-enter-next {
+  from {
+    opacity: 0;
+    transform: translateX(2rem);
+  }
+}
+
+@keyframes home-enter-prev {
+  from {
+    opacity: 0;
+    transform: translateX(-2rem);
+  }
+}

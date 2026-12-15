@@ -1,0 +1,94 @@
+/* 列表行、分组卡与开关（设置 / 管理类页面）。 */
+/* ---------- 列表行与分组卡（原版设置分组 18dp + 虚线边） ---------- */
+.list-group {
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-xs);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  border: 1px dashed var(--color-card-border);
+}
+
+.list-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  min-height: 5.5rem;
+  padding: var(--space-sm) var(--space-lg);
+  border-radius: 1.4rem;
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.list-row > .icon {
+  color: var(--color-text-secondary);
+}
+
+.list-row-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.list-row-title {
+  font-size: var(--text-body);
+}
+
+.list-row-subtitle {
+  overflow: hidden;
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.list-row.is-danger .list-row-title {
+  color: var(--color-danger);
+}
+
+.list-row.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(1.02);
+}
+
+.list-row.is-focused > .icon,
+.list-row.is-focused .list-row-subtitle {
+  color: var(--color-elevated);
+}
+
+/* ---------- 开关 ---------- */
+.switch {
+  position: relative;
+  flex: none;
+  width: 4.75rem;
+  height: 2.75rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-glass-border);
+  transition: background-color var(--duration) var(--ease);
+}
+
+.switch-thumb {
+  position: absolute;
+  top: 0.3rem;
+  left: 0.3rem;
+  width: 2.15rem;
+  height: 2.15rem;
+  border-radius: 50%;
+  background: var(--color-text);
+  transition: transform var(--duration) var(--ease);
+}
+
+.switch.is-on {
+  background: var(--color-accent);
+}
+
+.switch.is-on .switch-thumb {
+  background: var(--color-on-accent);
+  transform: translateX(2rem);
+}
+
+.list-row.is-focused .switch:not(.is-on) {
+  background: var(--color-text-tertiary);
+}

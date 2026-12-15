@@ -1,0 +1,47 @@
+{
+ "schema": 1,
+ "id": "com.iduanju.video.thdh",
+ "name": "探花视频",
+ "version": "1.0.1",
+ "author": {
+  "name": "iDuanJu",
+  "contact": "https://kigr.thdh.cc/"
+ },
+ "description": "探花视频（thdh.cc 系）：全量 CDN 封面镜像、真实 HLS 画质解析与干净无广告多线路直连",
+ "type": "video",
+ "adult": true,
+ "minAppVersion": "1.6.50",
+ "entry": "main.js",
+ "permissions": {
+  "http": [
+   "kigr.thdh.cc",
+   "thdh.cc",
+   "*.thdh.cc",
+   "*.thdh.net",
+   "*.aoksazysz.com",
+   "*.abfrkjesk.com",
+   "*.xnstuwhdws.com",
+   "*.pxyfwsxwsx.com",
+   "*.qfwyshwxsw.com",
+   "*.aoskkaxxz.com",
+   "*.mdutpianzxusifas.com",
+   "*.aosikazyy.com",
+   "*.hjrncplvdqsm.com"
+  ],
+  "media": [
+   "*.thdh.cc",
+   "*.thdh.net",
+   "*.aoksazysz.com",
+   "*.abfrkjesk.com",
+   "*.xnstuwhdws.com",
+   "*.pxyfwsxwsx.com",
+   "*.qfwyshwxsw.com",
+   "*.aoskkaxxz.com",
+   "*.mdutpianzxusifas.com",
+   "*.aosikazyy.com",
+   "*.hjrncplvdqsm.com",
+   "*.tsbfask.com"
+  ]
+ },
+ "capabilities": ["home", "category", "search", "detail", "play"]
+}

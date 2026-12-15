@@ -1,0 +1,116 @@
+/* 详情页：海报配色铺满顶部氛围背景，左海报右信息，下方直接是选集区。 */
+.detail-backdrop {
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 auto;
+  height: 56rem;
+  background:
+    radial-gradient(60% 80% at 82% 0%, color-mix(in srgb, var(--c1) 30%, transparent) 0%, transparent 70%),
+    radial-gradient(80% 95% at 15% 0%, color-mix(in srgb, var(--c0) 90%, transparent) 0%, transparent 75%),
+    linear-gradient(180deg, color-mix(in srgb, var(--c2) 70%, var(--color-bg)) 0%, var(--color-bg) 100%);
+}
+
+.detail-hero {
+  display: grid;
+  grid-template-columns: 22rem minmax(0, 1fr);
+  align-items: end;
+  gap: var(--space-xxl);
+  padding-top: var(--space-xxl);
+}
+
+.detail-poster .poster-art {
+  box-shadow: 0 2rem 4rem var(--color-scrim);
+}
+
+.detail-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  max-width: 70rem;
+}
+
+.detail-source {
+  align-self: flex-start;
+  padding: 0.3rem 0.9rem;
+  border-radius: var(--radius-tag);
+  background: var(--color-scrim-soft);
+  border: 1px solid var(--color-glass-border);
+  font-size: var(--text-small);
+}
+
+.detail-title {
+  font-size: var(--text-display);
+  font-weight: var(--weight-heavy);
+  line-height: 1.2;
+}
+
+.detail-meta,
+.detail-stats,
+.detail-cast {
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.detail-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  margin: var(--space-sm) 0;
+}
+
+/* 原版详情播放钮 50dp、白底，进度条嵌在按钮内 */
+.detail-play {
+  height: 5rem;
+  min-width: 21rem;
+  padding: 0 2.75rem;
+}
+
+.detail-play-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.detail-play .progress {
+  width: 100%;
+  background: var(--color-scrim-soft);
+}
+
+.detail-play .progress-fill {
+  background: var(--color-bg);
+}
+
+.detail-actions .icon-btn {
+  width: 5rem;
+  height: 5rem;
+}
+
+.detail-actions .btn.is-glass {
+  height: 5rem;
+}
+
+.detail-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.detail-desc {
+  display: -webkit-box;
+  max-width: 64rem;
+  overflow: hidden;
+  font-size: var(--text-body);
+  line-height: 1.6;
+  color: var(--color-text-secondary);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.detail-episodes {
+  margin-top: var(--space-xl);
+}
+
+.detail-episodes-status {
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}

@@ -1,0 +1,125 @@
+/* 设计令牌：颜色取自原版 Android 深色主题（ui/theme/Theme.kt），
+ * 尺寸按 1080p 电视、约 3 米观看距离放大。1rem = 舞台宽度 / 120（1920 宽时为 16px）。 */
+:root {
+  color-scheme: dark;
+
+  /* 颜色：原版深色主题 */
+  --color-bg: #0a0a0c;
+  --color-window: #111317;
+  --color-letterbox: #000;
+  --color-surface: #141418;
+  --color-elevated: #26272d;
+  --color-text: #f4f4f6;
+  --color-text-secondary: #9a9ca6;
+  --color-text-tertiary: rgb(154 156 166 / 0.64);
+  --color-accent: #c8f542;
+  --color-accent-deep: #a8df28;
+  --color-on-accent: #0a0a0c;
+  --color-accent-soft: rgb(200 245 66 / 0.15);
+  --color-accent-line: rgb(200 245 66 / 0.44);
+  --color-accent-strong-line: rgb(200 245 66 / 0.55);
+  --color-accent-warm: #f2b55c;
+  --color-glass: rgb(255 255 255 / 0.07);
+  --color-glass-border: rgb(255 255 255 / 0.13);
+  --color-hairline: rgb(255 255 255 / 0.1);
+  --color-card: rgb(255 255 255 / 0.055);
+  --color-card-border: rgb(255 255 255 / 0.11);
+  --color-bar: rgb(16 16 20 / 0.78);
+  --color-dock: rgb(14 14 18 / 0.9);
+  --color-sheet: rgb(20 20 24 / 0.92);
+  --color-frosted: rgb(28 30 36 / 0.78);
+  --color-indicator: rgb(255 255 255 / 0.11);
+  --color-danger: #ff6b6b;
+  --color-favorite: #ff5fa8;
+  --color-ok: #5fd08a;
+  --color-gold: #ffc740;
+  --color-silver: #c7d1e6;
+  --color-bronze: #db8c52;
+  --color-scrim: rgb(0 0 0 / 0.62);
+  --color-scrim-soft: rgb(0 0 0 / 0.32);
+  --color-shadow: rgb(0 0 0 / 0.22);
+  --color-text-muted: rgb(244 244 246 / 0.62);
+
+  /* 海报（CSS 生成）：同心纹、剧名投影、出品方、角标（原版白 90%）、排名徽标（原版黑 68%）、宽卡元信息 */
+  --color-poster-ring: rgb(255 255 255 / 0.09);
+  --color-poster-shadow: rgb(0 0 0 / 0.55);
+  --color-poster-studio: rgb(255 255 255 / 0.66);
+  --color-poster-badge: rgb(255 255 255 / 0.9);
+  --color-poster-meta: rgb(255 255 255 / 0.8);
+  --color-rank-badge: rgb(0 0 0 / 0.68);
+
+  /* 播放器（原版 PlayerChrome：圆钮黑 28%、胶囊黑 32% + 白 14% 描边、中央钮黑 46%、轨道白 22%） */
+  --color-player-button: rgb(0 0 0 / 0.28);
+  --color-player-pill: rgb(0 0 0 / 0.32);
+  --color-player-pill-border: rgb(255 255 255 / 0.14);
+  --color-player-center: rgb(0 0 0 / 0.46);
+  --color-player-track: rgb(255 255 255 / 0.22);
+  --gradient-player-top: linear-gradient(180deg, rgb(0 0 0 / 0.72) 0%, transparent 100%);
+  --gradient-player-bottom: linear-gradient(0deg, rgb(0 0 0 / 0.82) 0%, rgb(0 0 0 / 0.5) 55%, transparent 100%);
+
+  /* 原版氛围光（AmbientGlow warm）与播放按钮渐变 */
+  --glow-warm-start: rgb(200 245 66 / 0.14);
+  --glow-warm-mid: rgb(110 145 48 / 0.05);
+  --gradient-play: linear-gradient(90deg, var(--color-accent), var(--color-accent-deep));
+  --gradient-poster-scrim: linear-gradient(180deg, transparent 46%, var(--color-scrim) 100%);
+
+  /* 字体：原版使用系统默认字体，数字角标用等宽 */
+  --font-sans: system-ui, -apple-system, 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --font-serif: 'Songti SC', 'STSong', 'Noto Serif SC', 'Source Han Serif SC', serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, monospace;
+
+  /* 字号：电视 10 英尺尺度 */
+  --text-display: 3.5rem;
+  --text-hero: 2.75rem;
+  --text-tab-active: 2.5rem;
+  --text-title: 2rem;
+  --text-tab: 1.75rem;
+  --text-body: 1.5rem;
+  --text-meta: 1.25rem;
+  --text-small: 1.125rem;
+  --weight-heavy: 800;
+  --weight-bold: 700;
+  --weight-semibold: 600;
+
+  /* 圆角：海报 12dp、卡片 20dp、Hero 22dp、Sheet 28dp、选集格 12dp、标签 6dp */
+  --radius-poster: 1.25rem;
+  --radius-card: 1.75rem;
+  --radius-hero: 2rem;
+  --radius-sheet: 2.25rem;
+  --radius-cell: 1rem;
+  --radius-tag: 0.5rem;
+  --radius-badge: 0.4rem;
+  --radius-pill: 999rem;
+
+  /* 间距与安全区 */
+  --space-xs: 0.5rem;
+  --space-sm: 0.875rem;
+  --space-md: 1.25rem;
+  --space-lg: 1.75rem;
+  --space-xl: 2.5rem;
+  --space-xxl: 3.5rem;
+  /* 电视 5% overscan 安全区：1920×1080 下左右 96px、上下 54px */
+  --safe-x: 12rem;
+  --safe-y: 6.75rem;
+  --rail-left: 2.25rem;
+  --rail-width: 7.5rem;
+  --content-left: 12rem;
+
+  /* 尺寸 */
+  --poster-width: 13rem;
+  --wide-card-width: 24rem;
+  --control-height: 4rem;
+  --chip-height: 3.25rem;
+  --icon-size: 2rem;
+
+  /* 焦点：电视端新增，沿用原版 accent 作为焦点环 */
+  --focus-ring: 0.25rem;
+  --focus-scale: 1.08;
+  --focus-glow: 0 0 0 var(--focus-ring) var(--color-accent), 0 1.25rem 3rem rgb(0 0 0 / 0.55);
+
+  /* 动效：原版按压 0.96 缩放 */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --duration-fast: 140ms;
+  --duration: 220ms;
+  --blur-frosted: 2.25rem;
+}

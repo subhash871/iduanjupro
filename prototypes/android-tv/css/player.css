@@ -1,0 +1,264 @@
+/* 播放器：全屏视频 + 顶栏 / 底栏渐变遮罩。控件 5 秒无操作自动隐藏，暂停时中央显示播放钮。 */
+.screen.player-screen {
+  padding: 0;
+  overflow: hidden;
+  background: var(--color-letterbox);
+}
+
+.player-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: var(--color-letterbox);
+}
+
+.player-chrome {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.player-top,
+.player-bottom {
+  position: relative;
+  z-index: 1;
+  transition: opacity var(--duration) var(--ease);
+}
+
+.player-screen.is-chrome-hidden .player-top,
+.player-screen.is-chrome-hidden .player-bottom {
+  opacity: 0;
+}
+
+/* ---------- 顶栏 ---------- */
+.player-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: var(--safe-y) var(--safe-x) 7rem;
+  background: var(--gradient-player-top);
+}
+
+.player-badges {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  font-size: var(--text-small);
+  font-weight: var(--weight-bold);
+}
+
+.player-badge.is-solid {
+  padding: 0.1rem 0.55rem;
+  border-radius: var(--radius-badge);
+  background: var(--color-text);
+  color: var(--color-bg);
+}
+
+.player-badge.is-outline {
+  padding: 0.05rem 0.5rem;
+  border-radius: var(--radius-badge);
+  border: 1px solid currentColor;
+}
+
+/* ---------- 中央：暂停钮与快进提示 ---------- */
+.player-center {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.player-state,
+.player-osd {
+  grid-area: 1 / 1;
+}
+
+.player-state {
+  display: none;
+  place-items: center;
+  width: 7rem;
+  height: 7rem;
+  border-radius: 50%;
+  background: var(--color-player-center);
+}
+
+.player-state .icon {
+  width: 3.75rem;
+  height: 3.75rem;
+}
+
+.player-screen.is-paused .player-state {
+  display: grid;
+}
+
+.player-osd {
+  padding: var(--space-xs) var(--space-lg);
+  border-radius: var(--radius-pill);
+  background: var(--color-frosted);
+  font-size: var(--text-title);
+  font-weight: var(--weight-bold);
+  opacity: 0;
+  transform: translateY(7rem);
+  transition: opacity var(--duration) var(--ease);
+}
+
+.player-osd.is-visible {
+  opacity: 1;
+}
+
+/* ---------- 底栏 ---------- */
+.player-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: 10rem var(--safe-x) var(--safe-y);
+  background: var(--gradient-player-bottom);
+}
+
+.player-source-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.player-source {
+  padding: 0.15rem 0.7rem;
+  border-radius: var(--radius-badge);
+  background: var(--color-glass-border);
+  font-size: var(--text-small);
+  color: var(--color-text);
+}
+
+.player-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xl);
+}
+
+.player-title-large {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-hero);
+  font-weight: var(--weight-heavy);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.player-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.player-transport {
+  width: 4.5rem;
+  height: 4.5rem;
+  background: var(--color-player-button);
+}
+
+.player-transport.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+.player-transport[data-focus='player:toggle'] {
+  width: 5.5rem;
+  height: 5.5rem;
+}
+
+.player-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  height: 4rem;
+  padding: 0 1.4rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-player-pill);
+  border: 1px solid var(--color-player-pill-border);
+  font-size: var(--text-meta);
+  white-space: nowrap;
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.player-pill .icon {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+
+.player-pill.is-active .icon {
+  color: var(--color-favorite);
+}
+
+.player-pill.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+/* ---------- 进度条（原版 3.5dp 轨道，聚焦时加粗并显示 accent 拖柄） ---------- */
+.seek-bar {
+  display: block;
+  width: 100%;
+  padding: var(--space-sm) 0;
+}
+
+.seek-track {
+  position: relative;
+  display: block;
+  height: 0.45rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-player-track);
+}
+
+.seek-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-pill);
+  background: var(--color-text);
+  transform: scaleX(var(--progress, 0));
+  transform-origin: left center;
+}
+
+.seek-thumb {
+  position: absolute;
+  top: 50%;
+  left: calc(var(--progress, 0) * 100%);
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 50%;
+  background: var(--color-text);
+  transform: translate(-50%, -50%);
+}
+
+.seek-bar.is-focused .seek-track {
+  height: 0.8rem;
+}
+
+.seek-bar.is-focused .seek-fill,
+.seek-bar.is-focused .seek-thumb {
+  background: var(--color-accent);
+}
+
+.seek-bar.is-focused .seek-thumb {
+  box-shadow: 0 0 0 0.5rem var(--color-accent-soft);
+}
+
+.player-times {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}

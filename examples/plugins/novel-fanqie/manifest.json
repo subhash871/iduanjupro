@@ -1,0 +1,36 @@
+{
+ "schema": 1,
+ "id": "com.iduanju.novel.fanqie",
+ "name": "番茄小说",
+ "version": "1.0.1",
+ "author": {
+  "name": "iDuanJu",
+  "contact": "https://fanqienovel.com/"
+ },
+ "description": "番茄小说官网（fanqienovel.com）只读源：书城推荐、排行榜、详情、目录与正文；正文的字体混淆在插件内解码",
+ "type": "novel",
+ "adult": false,
+ "minAppVersion": "1.6.50",
+ "entry": "main.js",
+ "permissions": {
+  "http": [
+   "fanqienovel.com",
+   "api5-normal-sinfonlinea.fqnovel.com",
+   "log5-applog-lq.fqnovel.com"
+  ],
+  "media": [
+   "*.byteimg.com",
+   "*.fqnovelpic.com"
+  ],
+  "storage": true
+ },
+ "capabilities": [
+  "home",
+  "category",
+  "search",
+  "suggestions",
+  "detail",
+  "chapters",
+  "content"
+ ]
+}

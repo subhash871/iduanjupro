@@ -1,0 +1,155 @@
+/* 弹层（右侧面板 / 居中确认框）与轻提示。原版：Sheet 28dp、弹窗 26dp、毛玻璃 18dp。 */
+.overlay-layer {
+  position: absolute;
+  z-index: 20;
+  inset: 0;
+  display: flex;
+  background: var(--color-scrim-soft);
+  animation: overlay-fade var(--duration) var(--ease);
+}
+
+.overlay-layer.is-side {
+  justify-content: flex-end;
+}
+
+.overlay-layer.is-center {
+  align-items: center;
+  justify-content: center;
+}
+
+.sheet {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+  padding: var(--space-xl);
+  background: var(--color-sheet);
+  border: 1px solid var(--color-glass-border);
+  backdrop-filter: blur(var(--blur-frosted));
+  box-shadow: 0 1.5rem 4rem var(--color-shadow);
+}
+
+.sheet.is-side {
+  width: 38rem;
+  height: 100%;
+  overflow-y: auto;
+  padding-top: var(--safe-y);
+  border-radius: var(--radius-sheet) 0 0 var(--radius-sheet);
+  animation: sheet-slide var(--duration) var(--ease);
+}
+
+.sheet.is-center {
+  width: 46rem;
+  border-radius: var(--radius-sheet);
+}
+
+.sheet-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.sheet-title {
+  font-size: var(--text-title);
+  font-weight: var(--weight-bold);
+}
+
+.sheet-subtitle,
+.sheet-message {
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.sheet-message {
+  font-size: var(--text-body);
+}
+
+.sheet-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-md);
+}
+
+.menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.menu-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-height: 4.75rem;
+  padding: 0 var(--space-lg);
+  border-radius: 1.4rem;
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.menu-row.is-selected {
+  background: var(--color-glass);
+}
+
+.menu-check {
+  width: 2rem;
+  color: var(--color-accent);
+  font-weight: var(--weight-heavy);
+}
+
+.menu-label {
+  flex: 1;
+  font-size: var(--text-body);
+}
+
+.menu-detail {
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.menu-row.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(1.02);
+}
+
+.menu-row.is-focused .menu-check,
+.menu-row.is-focused .menu-detail {
+  color: var(--color-elevated);
+}
+
+/* 原版 Toast 22dp 圆角 */
+.toast {
+  position: absolute;
+  z-index: 30;
+  left: var(--safe-x);
+  bottom: var(--safe-y);
+  max-width: 60rem;
+  padding: var(--space-sm) var(--space-xl);
+  border-radius: var(--radius-hero);
+  background: var(--color-frosted);
+  border: 1px solid var(--color-glass-border);
+  backdrop-filter: blur(var(--blur-frosted));
+  font-size: var(--text-body);
+  opacity: 0;
+  transform: translateY(1rem);
+  transition: opacity var(--duration) var(--ease), transform var(--duration) var(--ease);
+  pointer-events: none;
+}
+
+.toast.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@keyframes overlay-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes sheet-slide {
+  from {
+    transform: translateX(2rem);
+    opacity: 0;
+  }
+}

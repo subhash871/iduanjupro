@@ -1,0 +1,899 @@
+part of '../app_controller.dart';
+
+extension AppControllerComicMusicExt on AppController {
+  // ==================== Comic ====================
+
+  Future<void> openComic(MediaItem item, {bool forceRefresh = false}) async {
+    if (core == null) return;
+    if (activeTab != NavTab.comic) _returnTab = activeTab;
+    inspectingDetail = null;
+    comicImmersive = false;
+    activeTab = NavTab.comic;
+    // Reuse already-loaded comic instantly when clicking back into the same book
+    if (!forceRefresh &&
+        activeComic != null &&
+        activeComic!.id == item.id &&
+        activeComic!.pluginId == item.pluginId &&
+        comicImages.isNotEmpty) {
+      notifyListeners();
+      return;
+    }
+    final gen = ++_comicGen;
+    final incomingSid = '${item.pluginId}:${item.id}';
+    if (activeComic?.sid != incomingSid) {
+      _prefetchedComicImageUrls.clear();
+    }
+    activeComic = MediaDetail(
+      id: item.id,
+      pluginId: item.pluginId,
+      title: item.title,
+      cover: item.cover,
+      desc: '',
+      tags: item.tags,
+      actors: item.actors,
+      lines: const [],
+      chapters: const [],
+    );
+    activeComicChapterIndex = 0;
+    comicImages = [];
+    comicError = null;
+    loadingComic = true;
+    notifyListeners();
+    try {
+      final detailJson = await core!.invoke('plugin.detail', {
+        'pluginId': item.pluginId,
+        'id': item.id,
+      }) as Map<String, dynamic>;
+      if (gen != _comicGen) return;
+      final loaded = MediaDetail.fromJson(detailJson);
+      activeComic = loaded.title.isEmpty
+          ? MediaDetail(
+              id: loaded.id,
+              pluginId: loaded.pluginId,
+              title: item.title,
+              cover: loaded.cover.isNotEmpty ? loaded.cover : item.cover,
+              desc: loaded.desc,
+              author: loaded.author,
+              tags: loaded.tags.isNotEmpty ? loaded.tags : item.tags,
+              actors: loaded.actors,
+              lines: loaded.lines,
+              chapters: loaded.chapters,
+            )
+          : loaded;
+      activeComicChapterIndex = 0;
+      if (activeComic!.chapters.isNotEmpty) {
+        await loadComicChapter(0, forceRefresh: forceRefresh, generation: gen);
+      } else {
+        comicError = '该漫画暂无可读章节';
+      }
+    } catch (e) {
+      if (gen != _comicGen) return;
+      comicError = '打开漫画失败：$e';
+      showToast(comicError!);
+    } finally {
+      if (gen == _comicGen) {
+        loadingComic = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  bool isComicChapterCached(int idx) {
+    final comic = activeComic;
+    if (comic == null || idx < 0 || idx >= comic.chapters.length) return false;
+    return _comicChapterCache.containsKey(
+      '${comic.sid}:${comic.chapters[idx].id}',
+    );
+  }
+
+  void prefetchComicImages(List<String> urls) {
+    if (core == null || urls.isEmpty) return;
+    final fresh = <String>[];
+    for (final raw in urls) {
+      final u = raw.trim();
+      if (u.isEmpty || _prefetchedComicImageUrls.contains(u)) continue;
+      if (_prefetchedComicImageUrls.length > 512) {
+        _prefetchedComicImageUrls.clear();
+      }
+      _prefetchedComicImageUrls.add(u);
+      fresh.add(u);
+    }
+    if (fresh.isEmpty) return;
+    unawaited(
+      core!
+          .invoke('proxy.prefetch_images', {'urls': fresh})
+          .catchError((_) => null),
+    );
+  }
+
+  Future<void> prefetchNextComicChapter({int lookaheadPages = 6}) async {
+    final comic = activeComic;
+    if (core == null || comic == null) return;
+    final nextIdx = activeComicChapterIndex + 1;
+    if (nextIdx >= comic.chapters.length) return;
+    final nextChapterId = comic.chapters[nextIdx].id;
+    final cacheKey = '${comic.sid}:$nextChapterId';
+    final cached = _comicChapterCache[cacheKey];
+    if (cached != null) {
+      if (cached.isNotEmpty) {
+        prefetchComicImages(
+          cached.take(lookaheadPages).map((e) => e.displayUrl).toList(),
+        );
+      }
+      return;
+    }
+    if (!_prefetchingComicChapters.add(cacheKey)) return;
+    try {
+      final res = await core!.invoke('plugin.pages', {
+        'pluginId': comic.pluginId,
+        'id': comic.id,
+        'mangaId': comic.id,
+        'chapterId': nextChapterId,
+      }) as Map<String, dynamic>;
+      final imgs = ((res['images'] as List?) ?? const [])
+          .map(
+            (e) => ComicImageItem.fromJson(Map<String, dynamic>.from(e as Map)),
+          )
+          .toList();
+      if (imgs.isNotEmpty) {
+        if (_comicChapterCache.length > 24) {
+          _comicChapterCache.remove(_comicChapterCache.keys.first);
+        }
+        _comicChapterCache[cacheKey] = imgs;
+        prefetchComicImages(
+          imgs.take(lookaheadPages).map((e) => e.displayUrl).toList(),
+        );
+      }
+    } catch (_) {
+      // Silent background prefetch failure — foreground load will retry normally.
+    } finally {
+      _prefetchingComicChapters.remove(cacheKey);
+    }
+  }
+
+  Future<void> loadComicChapter(
+    int idx, {
+    bool forceRefresh = false,
+    int? generation,
+  }) async {
+    if (core == null || activeComic == null) return;
+    if (idx < 0 || idx >= activeComic!.chapters.length) return;
+    final gen = generation ?? ++_comicGen;
+    activeComicChapterIndex = idx;
+    final chapterId = activeComic!.chapters[idx].id;
+    final cacheKey = '${activeComic!.sid}:$chapterId';
+    if (!forceRefresh && _comicChapterCache.containsKey(cacheKey)) {
+      comicImages = _comicChapterCache[cacheKey]!;
+      comicError = null;
+      loadingComic = false;
+      notifyListeners();
+      if (comicImages.isNotEmpty) {
+        prefetchComicImages(
+          comicImages.take(8).map((e) => e.displayUrl).toList(),
+        );
+        if (comicImages.length <= 6) {
+          unawaited(prefetchNextComicChapter());
+        }
+      }
+      return;
+    }
+    comicImages = [];
+    comicError = null;
+    loadingComic = true;
+    notifyListeners();
+    try {
+      final res = await core!.invoke('plugin.pages', {
+        'pluginId': activeComic!.pluginId,
+        'id': activeComic!.id,
+        'mangaId': activeComic!.id,
+        'chapterId': chapterId,
+      }) as Map<String, dynamic>;
+      if (gen != _comicGen) return;
+      final imgs = ((res['images'] as List?) ?? const [])
+          .map(
+            (e) => ComicImageItem.fromJson(Map<String, dynamic>.from(e as Map)),
+          )
+          .toList();
+      comicImages = imgs;
+      if (imgs.isNotEmpty) {
+        if (_comicChapterCache.length > 24) {
+          _comicChapterCache.remove(_comicChapterCache.keys.first);
+        }
+        _comicChapterCache[cacheKey] = imgs;
+        prefetchComicImages(imgs.take(8).map((e) => e.displayUrl).toList());
+        if (imgs.length <= 6) {
+          unawaited(prefetchNextComicChapter());
+        }
+      } else {
+        comicError = '当前章节未返回图片';
+      }
+    } catch (e) {
+      if (gen != _comicGen) return;
+      comicError = '加载章节失败：$e';
+      showToast(comicError!);
+    } finally {
+      if (gen == _comicGen) {
+        loadingComic = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  // ==================== Unified Yimeng Music Hub ====================
+
+  Future<void> ensureMusicHubLoaded({bool force = false}) async {
+    if (core == null) return;
+    if (loadingMusicHub) return;
+    if (musicHubLoaded && !force) return;
+    if (unifiedMusicSources.where((s) => s.enabled).isEmpty) return;
+
+    loadingMusicHub = true;
+    notifyListeners();
+    try {
+      final results = await Future.wait([
+        core!.invoke('music.charts').catchError((_) => {'charts': []}),
+        core!.invoke('music.playlists').catchError((_) => {'playlists': []}),
+        core!.invoke('music.daily').catchError((_) => {'tracks': []}),
+        core!.invoke('music.fm').catchError((_) => {'tracks': []}),
+        core!
+            .invoke('music.account_playlists')
+            .catchError((_) => {'playlists': []}),
+      ]);
+      final chartsMap = results[0] as Map<String, dynamic>;
+      final plMap = results[1] as Map<String, dynamic>;
+      final dailyMap = results[2] as Map<String, dynamic>;
+      final fmMap = results[3] as Map<String, dynamic>;
+      final cloudMap = results[4] as Map<String, dynamic>;
+
+      musicCharts = ((chartsMap['charts'] as List?) ?? const [])
+          .map((e) => MusicChart.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      musicPlaylists = ((plMap['playlists'] as List?) ?? const [])
+          .map(
+            (e) => MusicPlaylist.fromJson(Map<String, dynamic>.from(e as Map)),
+          )
+          .toList();
+      musicDailyTracks = ((dailyMap['tracks'] as List?) ?? const [])
+          .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      musicFmTracks = ((fmMap['tracks'] as List?) ?? const [])
+          .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      musicFmLabel = (fmMap['sourceLabel'] ?? '私人 FM').toString();
+      musicCloudPlaylists = ((cloudMap['playlists'] as List?) ?? const [])
+          .map(
+            (e) => MusicPlaylist.fromJson(Map<String, dynamic>.from(e as Map)),
+          )
+          .toList();
+      musicHubLoaded = true;
+    } catch (e) {
+      showToast('加载音乐广场失败：$e');
+    } finally {
+      loadingMusicHub = false;
+      notifyListeners();
+    }
+  }
+
+  Future<List<MusicTrack>> fetchPlaylistTracks(MusicPlaylist pl) async {
+    if (pl.tracks.isNotEmpty) return pl.tracks;
+    if (core == null) return const [];
+    try {
+      final res = await core!.invoke('music.playlist_detail', {
+        'pluginId': pl.pluginId,
+        'id': pl.id,
+      }) as Map<String, dynamic>;
+      return ((res['tracks'] as List?) ?? const [])
+          .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+    } catch (e) {
+      showToast('读取歌单失败：$e');
+      return const [];
+    }
+  }
+
+  Future<void> searchMusic(String query, {String pluginId = ''}) async {
+    final q = query.trim();
+    if (core == null || q.isEmpty) return;
+    musicSearchQuery = q;
+    searchingMusic = true;
+    notifyListeners();
+    unawaited(searchMusicPlaylists(q, pluginId: pluginId, limit: 12));
+    try {
+      final res = await core!.invoke('music.search', {
+        'query': q,
+        if (pluginId.isNotEmpty) 'pluginId': pluginId,
+      }) as Map<String, dynamic>;
+      musicResults = ((res['tracks'] as List?) ?? const [])
+          .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+    } catch (e) {
+      showToast('搜歌失败：$e');
+    } finally {
+      searchingMusic = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> searchMusicPlaylists(
+    String query, {
+    String pluginId = '',
+    int limit = 18,
+  }) async {
+    final q = query.trim();
+    final gen = ++_musicPlaylistSearchGen;
+    if (q.isEmpty) {
+      musicPlaylistSearchQuery = '';
+      musicSearchPlaylists = [];
+      musicPlaylistSearchOnlineSources = 0;
+      searchingMusicPlaylists = false;
+      notifyListeners();
+      return;
+    }
+    if (core == null) return;
+    musicPlaylistSearchQuery = q;
+    searchingMusicPlaylists = true;
+    notifyListeners();
+    try {
+      final res = await core!.invoke('music.search_playlists', {
+        'query': q,
+        if (pluginId.isNotEmpty) 'pluginId': pluginId,
+        'limit': limit,
+      }) as Map<String, dynamic>;
+      if (gen != _musicPlaylistSearchGen) return;
+      musicSearchPlaylists = ((res['playlists'] as List?) ?? const [])
+          .map((e) => MusicPlaylist.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      musicPlaylistSearchOnlineSources =
+          (res['onlineSources'] as num?)?.toInt() ?? 0;
+    } catch (_) {
+      if (gen != _musicPlaylistSearchGen) return;
+      musicSearchPlaylists = [];
+    } finally {
+      if (gen == _musicPlaylistSearchGen) {
+        searchingMusicPlaylists = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> playMusicTrack(
+    MusicTrack track, {
+    List<MusicTrack>? queue,
+  }) async {
+    if (core == null) return;
+    if (queue != null && queue.isNotEmpty) {
+      musicQueue = List<MusicTrack>.from(queue);
+      musicQueueIndex = musicQueue.indexWhere((t) => t.uid == track.uid);
+      if (musicQueueIndex < 0) {
+        musicQueue.insert(0, track);
+        musicQueueIndex = 0;
+      }
+    } else if (musicQueue.isEmpty) {
+      musicQueue = [track];
+      musicQueueIndex = 0;
+    } else {
+      final idx = musicQueue.indexWhere((t) => t.uid == track.uid);
+      if (idx >= 0) {
+        musicQueueIndex = idx;
+      } else {
+        musicQueue.insert(0, track);
+        musicQueueIndex = 0;
+      }
+    }
+    currentTrack = track;
+    currentLyricsLrc = '';
+    currentLyricsTrans = '';
+    currentLyricsSource = '';
+    currentAudioQuality = '';
+    currentAudioSource = track.platform;
+    notifyListeners();
+
+    try {
+      final res = await core!.invoke('music.resolve', {
+        'pluginId': track.pluginId,
+        'track': track.toJson(),
+        'quality': settings.musicPreferredQuality,
+      }) as Map<String, dynamic>;
+      final url = (res['proxiedUrl'] ?? res['url'] ?? '').toString();
+      if (url.isEmpty) throw const RpcException('E_PLAY', '未能解析歌曲直链');
+      currentAudioQuality = (res['quality'] ?? '').toString();
+      currentAudioSource = (res['actualSource'] ?? track.platform).toString();
+
+      // Backfill missing cover / album from resolve payload or cached hub playlists
+      final resolvedCover = (res['cover'] ?? '').toString();
+      final resolvedAlbum = (res['album'] ?? '').toString();
+      String finalCover = track.cover.isNotEmpty ? track.cover : resolvedCover;
+      if (finalCover.isEmpty) {
+        finalCover = _findFallbackCoverForTrack(track);
+      }
+      final finalAlbum = track.album.isNotEmpty ? track.album : resolvedAlbum;
+      if (finalCover != track.cover || finalAlbum != track.album) {
+        final enriched = track.copyWith(cover: finalCover, album: finalAlbum);
+        currentTrack = enriched;
+        if (musicQueueIndex >= 0 &&
+            musicQueueIndex < musicQueue.length &&
+            musicQueue[musicQueueIndex].uid == track.uid) {
+          musicQueue[musicQueueIndex] = enriched;
+        }
+      }
+
+      await videoPlayer.pause();
+      await _applyMusicEqPreset(settings.musicEqPreset);
+      await musicPlayer.open(Media(url));
+      notifyListeners();
+
+      // Fetch synced lyrics from native plugin first, then LRCLIB fallback
+      core!
+          .invoke('music.lyrics', {
+            'pluginId': track.pluginId,
+            'id': track.id,
+            'title': track.title,
+            'artist': track.artist,
+            'extraHash': track.extraHash ?? '',
+          })
+          .then((v) {
+            if (v is Map && currentTrack?.uid == track.uid) {
+              currentLyricsLrc = (v['lrc'] ?? '').toString();
+              currentLyricsTrans = (v['trans'] ?? '').toString();
+              currentLyricsSource = (v['source'] ?? '').toString();
+              notifyListeners();
+            }
+          })
+          .catchError((_) {});
+    } catch (e) {
+      showToast('播放歌曲失败：$e');
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> fetchMusicAlternatives(MusicTrack track) async {
+    if (core == null) return const [];
+    try {
+      final res = await core!.invoke('music.alternatives', {
+        'pluginId': track.pluginId,
+        'track': track.toJson(),
+        'quality': settings.musicPreferredQuality,
+      }) as Map<String, dynamic>;
+      return ((res['alternatives'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> switchMusicToAlternative(Map<String, dynamic> alt) async {
+    final url = (alt['proxiedUrl'] ?? alt['url'] ?? '').toString();
+    if (url.isEmpty) return;
+    final lxId = (alt['lxSourceId'] ?? '').toString();
+    if (lxId.isNotEmpty && core != null) {
+      try {
+        await core!.invoke('music.promote_source', {'id': lxId});
+        await refreshSnapshot();
+      } catch (_) {}
+    }
+    final resumePos = musicPosition;
+    currentAudioQuality = (alt['quality'] ?? '').toString();
+    currentAudioSource = (alt['sourceLabel'] ?? currentAudioSource).toString();
+    await videoPlayer.pause();
+    await _applyMusicEqPreset(settings.musicEqPreset);
+    await musicPlayer.open(Media(url));
+    if (resumePos.inMilliseconds > 1500) {
+      await Future.delayed(const Duration(milliseconds: 220));
+      await musicPlayer.seek(resumePos);
+    }
+    notifyListeners();
+    showToast('已切换音源：$currentAudioSource');
+  }
+
+  Future<void> promoteAndResolveMusicSource(String sourceId, String sourceName) async {
+    if (core == null) return;
+    try {
+      await core!.invoke('music.promote_source', {'id': sourceId});
+      await refreshSnapshot();
+      final track = currentTrack;
+      if (track != null) {
+        final resumePos = musicPosition;
+        final res = await core!.invoke('music.resolve', {
+          'pluginId': track.pluginId,
+          'track': track.toJson(),
+          'quality': settings.musicPreferredQuality,
+        }) as Map<String, dynamic>;
+        final url = (res['proxiedUrl'] ?? res['url'] ?? '').toString();
+        if (url.isNotEmpty) {
+          currentAudioQuality = (res['quality'] ?? '').toString();
+          currentAudioSource = (res['actualSource'] ?? sourceName).toString();
+          await videoPlayer.pause();
+          await _applyMusicEqPreset(settings.musicEqPreset);
+          await musicPlayer.open(Media(url));
+          if (resumePos.inMilliseconds > 1500) {
+            await Future.delayed(const Duration(milliseconds: 220));
+            await musicPlayer.seek(resumePos);
+          }
+          notifyListeners();
+          showToast('已置顶并切换至「$sourceName」');
+          return;
+        }
+      }
+      showToast('已将「$sourceName」设为优先音源');
+    } catch (e) {
+      showToast('切换音源失败：$e');
+    }
+  }
+
+  String _findFallbackCoverForTrack(MusicTrack target) {
+    for (final list in [
+      musicFavorites,
+      musicResults,
+      musicDailyTracks,
+      musicFmTracks,
+      ...musicCharts.map((c) => c.tracks),
+      ...musicPlaylists.map((p) => p.tracks),
+      ...musicCloudPlaylists.map((p) => p.tracks),
+    ]) {
+      for (final t in list) {
+        if ((t.uid == target.uid ||
+                (t.title == target.title && t.artist == target.artist)) &&
+            t.cover.isNotEmpty) {
+          return t.cover;
+        }
+      }
+    }
+    return '';
+  }
+
+  Future<void> setMusicPreferredQuality(String quality, {bool reResolveCurrent = false}) async {
+    final normalized = switch (quality) {
+      'standard' || 'high' || 'lossless' || 'hires' => quality,
+      _ => 'high',
+    };
+    await updateSettings(settings.copyWith(musicPreferredQuality: normalized));
+    final label = switch (normalized) {
+      'hires' => 'Hi-Res 母带',
+      'lossless' => '无损 FLAC',
+      'high' => '极高 320k',
+      _ => '标准 128k',
+    };
+    final track = currentTrack;
+    if (reResolveCurrent && track != null && core != null) {
+      try {
+        final resumePos = musicPosition;
+        final res = await core!.invoke('music.resolve', {
+          'pluginId': track.pluginId,
+          'track': track.toJson(),
+          'quality': normalized,
+        }) as Map<String, dynamic>;
+        final url = (res['proxiedUrl'] ?? res['url'] ?? '').toString();
+        if (url.isNotEmpty) {
+          currentAudioQuality = (res['quality'] ?? '').toString();
+          currentAudioSource = (res['actualSource'] ?? currentAudioSource).toString();
+          await videoPlayer.pause();
+          await _applyMusicEqPreset(settings.musicEqPreset);
+          await musicPlayer.open(Media(url));
+          if (resumePos.inMilliseconds > 1500) {
+            await Future.delayed(const Duration(milliseconds: 220));
+            await musicPlayer.seek(resumePos);
+          }
+          notifyListeners();
+          showToast('默认音质已设为 $label（当前：$currentAudioQuality）');
+          return;
+        }
+      } catch (_) {}
+    }
+    showToast('默认音质已设为 $label');
+  }
+
+  Future<void> setMusicEqPreset(String preset) async {
+    await updateSettings(settings.copyWith(musicEqPreset: preset));
+    final label = switch (preset) {
+      'bass' => '重低音 Bass',
+      'pop' => '流行人声 Pop',
+      'rock' => '摇滚现场 Rock',
+      'jazz' => '爵士暖调 Jazz',
+      'surround' => '3D 环绕空间',
+      'vocal' => '清澈人声 Vocal',
+      _ => '原声纯净',
+    };
+    showToast('已切换音效：$label');
+  }
+
+  Future<void> cycleMusicPlayMode() async {
+    final next = switch (settings.musicPlayMode) {
+      'loop' => 'single',
+      'single' => 'shuffle',
+      _ => 'loop',
+    };
+    await updateSettings(settings.copyWith(musicPlayMode: next));
+    final label = switch (next) {
+      'single' => '单曲循环',
+      'shuffle' => '随机播放',
+      _ => '列表循环',
+    };
+    showToast('播放模式：$label');
+  }
+
+  void removeFromMusicQueue(int index) {
+    if (index < 0 || index >= musicQueue.length) return;
+    final removingCurrent = index == musicQueueIndex;
+    musicQueue.removeAt(index);
+    if (musicQueue.isEmpty) {
+      musicQueueIndex = -1;
+      currentTrack = null;
+      musicPlayer.stop();
+    } else if (removingCurrent) {
+      final nextIdx = index.clamp(0, musicQueue.length - 1);
+      playMusicTrack(musicQueue[nextIdx]);
+    } else if (index < musicQueueIndex) {
+      musicQueueIndex--;
+    }
+    notifyListeners();
+  }
+
+  void reorderMusicQueue(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= musicQueue.length) return;
+    if (newIndex < 0 || newIndex >= musicQueue.length) return;
+    if (oldIndex == newIndex) return;
+    final activeUid = currentTrack?.uid;
+    final moved = musicQueue.removeAt(oldIndex);
+    musicQueue.insert(newIndex, moved);
+    if (activeUid != null) {
+      musicQueueIndex = musicQueue.indexWhere((t) => t.uid == activeUid);
+    }
+    notifyListeners();
+  }
+
+  void clearMusicQueue() {
+    musicQueue.clear();
+    musicQueueIndex = -1;
+    currentTrack = null;
+    musicNowPlayingOpen = false;
+    musicPlayer.stop();
+    notifyListeners();
+  }
+
+  void playTrackNextInQueue(MusicTrack track) {
+    final existingIdx = musicQueue.indexWhere((t) => t.uid == track.uid);
+    if (existingIdx == musicQueueIndex) return;
+    if (existingIdx >= 0) {
+      musicQueue.removeAt(existingIdx);
+      if (existingIdx < musicQueueIndex) musicQueueIndex--;
+    }
+    final insertAt = (musicQueueIndex + 1).clamp(0, musicQueue.length);
+    musicQueue.insert(insertAt, track);
+    notifyListeners();
+    showToast('已将「${track.title}」设为下一首播放');
+  }
+
+  Future<void> setMusicVolume(double v, {bool persist = false}) async {
+    final clamped = v.clamp(0.0, 1.0).toDouble();
+    musicVolume = clamped;
+    musicMuted = clamped <= 0.001;
+    unawaited(musicPlayer.setVolume(effectiveMusicVolume * 100.0).catchError((_) {}));
+    if (persist && (settings.musicVolume - clamped).abs() > 0.005) {
+      await updateSettings(settings.copyWith(musicVolume: clamped));
+    } else {
+      notifyListeners();
+    }
+  }
+
+  void toggleMusicMute() {
+    if (musicMuted || musicVolume <= 0.001) {
+      musicMuted = false;
+      if (musicVolume <= 0.01) {
+        musicVolume = 0.5;
+      }
+    } else {
+      musicMuted = true;
+    }
+    unawaited(musicPlayer.setVolume(effectiveMusicVolume * 100.0).catchError((_) {}));
+    notifyListeners();
+  }
+
+  void openMusicAlbum(MusicTrack track) {
+    final album = track.album.trim();
+    if (album.isEmpty) return;
+    pendingAlbumTrack = track;
+    musicAlbumTrigger++;
+    musicNowPlayingOpen = false;
+    activeTab = NavTab.music;
+    musicSubTab = 0;
+    notifyListeners();
+  }
+
+  Future<List<MusicTrack>> fetchAlbumTracks(MusicTrack track) async {
+    final album = track.album.trim();
+    if (core == null || album.isEmpty) return [track];
+    final normAlbum = album.toLowerCase();
+    final query = track.artist.trim().isNotEmpty ? '$album ${track.artist.trim()}' : album;
+    try {
+      final res = await core!.invoke('music.search', {'query': query}) as Map<String, dynamic>;
+      var all = ((res['tracks'] as List?) ?? const [])
+          .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      if (all.isEmpty && query != album) {
+        final fallback = await core!.invoke('music.search', {'query': album}) as Map<String, dynamic>;
+        all = ((fallback['tracks'] as List?) ?? const [])
+            .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      }
+      final exact = all.where((t) => t.album.trim().toLowerCase() == normAlbum).toList();
+      final partial = exact.isNotEmpty
+          ? exact
+          : all.where((t) => t.album.trim().toLowerCase().contains(normAlbum) || normAlbum.contains(t.album.trim().toLowerCase())).toList();
+      final picked = partial.isNotEmpty ? partial : all;
+      final seen = <String>{};
+      final out = <MusicTrack>[];
+      void addUnique(MusicTrack item) {
+        final k = '${item.title.trim().toLowerCase()}|${item.artist.trim().toLowerCase()}';
+        if (seen.add(k)) out.add(item);
+      }
+      for (final t in picked) {
+        addUnique(t);
+      }
+      if (!out.any((t) => t.uid == track.uid)) {
+        addUnique(track);
+      }
+      return out.isNotEmpty ? out : [track];
+    } catch (_) {
+      return [track];
+    }
+  }
+
+  void jumpToMusicSearch(String keyword) {
+    final q = keyword.trim();
+    if (q.isEmpty) return;
+    musicSearchQuery = q;
+    musicSearchTrigger++;
+    musicNowPlayingOpen = false;
+    activeTab = NavTab.music;
+    musicSubTab = 0;
+    notifyListeners();
+    unawaited(searchMusic(q));
+  }
+
+  Future<void> playNextMusic() async {
+    if (musicQueue.isEmpty) return;
+    int nextIdx;
+    if (settings.musicPlayMode == 'shuffle' && musicQueue.length > 1) {
+      final rng = math.Random();
+      do {
+        nextIdx = rng.nextInt(musicQueue.length);
+      } while (nextIdx == musicQueueIndex);
+    } else {
+      nextIdx = (musicQueueIndex + 1) % musicQueue.length;
+    }
+    await playMusicTrack(musicQueue[nextIdx]);
+  }
+
+  Future<void> playPrevMusic() async {
+    if (musicQueue.isEmpty) return;
+    final prevIdx =
+        (musicQueueIndex - 1 + musicQueue.length) % musicQueue.length;
+    await playMusicTrack(musicQueue[prevIdx]);
+  }
+
+  bool isMusicFavorited(MusicTrack t) =>
+      musicFavorites.any((x) => x.canonicalKey == t.canonicalKey);
+
+  Future<void> toggleMusicFavorite(MusicTrack t) async {
+    if (core == null) return;
+    final res = await core!.invoke(
+      'music.favorite_toggle',
+      t.toJson(),
+    ) as Map<String, dynamic>;
+    await refreshSnapshot();
+    showToast(res['favorited'] == true ? '已收藏到音乐典藏' : '已移出音乐典藏');
+  }
+
+  Future<void> addNavidromeNas({
+    required String name,
+    required String serverUrl,
+    required String username,
+    required String password,
+  }) async {
+    await addPersonalNas(
+      kind: 'navidrome',
+      name: name,
+      serverUrl: serverUrl,
+      username: username,
+      password: password,
+    );
+  }
+
+  Future<bool> addPersonalNas({
+    required String kind,
+    required String name,
+    required String serverUrl,
+    required String username,
+    required String password,
+  }) async {
+    if (core == null) return false;
+    final kindLabel = switch (kind) {
+      'emby' => 'Emby',
+      'jellyfin' => 'Jellyfin',
+      'fnos' => '飞牛音乐 fnOS',
+      _ => 'Navidrome',
+    };
+    try {
+      await core!.invoke('music.add_nas', {
+        'name': name.trim().isEmpty ? kindLabel : name.trim(),
+        'config': {
+          'kind': kind,
+          'serverUrl': serverUrl.trim(),
+          'username': username.trim(),
+          'password': password,
+        },
+      });
+      await refreshSnapshot();
+      musicHubLoaded = false;
+      showToast('已添加 $kindLabel 个人曲库');
+      return true;
+    } catch (e) {
+      showToast('添加 NAS 失败：$e');
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>?> testPersonalNas({
+    required String kind,
+    required String serverUrl,
+    required String username,
+    required String password,
+  }) async {
+    if (core == null) return null;
+    try {
+      final res = await core!.invoke('music.test_nas', {
+        'config': {
+          'kind': kind,
+          'serverUrl': serverUrl.trim(),
+          'username': username.trim(),
+          'password': password,
+        },
+      }) as Map<String, dynamic>;
+      return res;
+    } catch (e) {
+      showToast('连接测试失败：$e');
+      return null;
+    }
+  }
+
+  Future<List<MusicTrack>> fetchNasTracks(String sourceId) async {
+    if (core == null) return const [];
+    try {
+      final res = await core!.invoke('music.nas_tracks', {
+        'id': sourceId,
+      }) as Map<String, dynamic>;
+      return ((res['tracks'] as List?) ?? const [])
+          .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+    } catch (e) {
+      showToast('拉取 NAS 曲库失败：$e');
+      return const [];
+    }
+  }
+
+  Future<bool> importMusicScript(
+    String script, {
+    String protocol = 'auto',
+  }) async {
+    if (core == null || script.trim().isEmpty) return false;
+    final proto = protocol == 'auto'
+        ? ((script.contains('globalThis.lx') || script.contains('lx.on'))
+              ? 'lx'
+              : 'musicfree')
+        : protocol;
+    try {
+      await core!.invoke('music.import_script', {
+        'script': script,
+        'protocol': proto,
+      });
+      await refreshSnapshot();
+      musicHubLoaded = false;
+      showToast('已导入 ${proto == "lx" ? "洛雪" : "MusicFree"} 音乐脚本');
+      return true;
+    } catch (e) {
+      showToast('导入脚本失败：$e');
+      return false;
+    }
+  }
+}

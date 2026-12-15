@@ -1,0 +1,301 @@
+/* 海报、海报卡、排名徽标、继续观看卡、横向货架。
+ * 海报为 CSS 生成（--c0 主色 / --c1 高光 / --c2 暗部），无外部图片。
+ * 例外说明：海报内的剧名、出品方字号用容器单位 cqw，随海报尺寸等比缩放（同一组件在货架、详情、榜单里大小不同）。 */
+.poster-art {
+  position: relative;
+  display: block;
+  container-type: inline-size;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border-radius: var(--radius-poster);
+  border: 1px solid var(--color-card-border);
+  background:
+    radial-gradient(85% 60% at 72% 18%, color-mix(in srgb, var(--c1) 55%, transparent) 0%, transparent 70%),
+    radial-gradient(90% 70% at 8% 100%, color-mix(in srgb, var(--c0) 95%, transparent) 0%, transparent 75%),
+    linear-gradient(160deg, var(--c0) 0%, var(--c2) 100%);
+  transition: transform var(--duration) var(--ease), box-shadow var(--duration) var(--ease);
+}
+
+.poster-art::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: repeating-radial-gradient(circle at 74% 20%, var(--color-poster-ring) 0 0.12rem, transparent 0.12rem 9cqw);
+  mask: radial-gradient(70% 55% at 74% 20%, var(--color-letterbox) 0%, transparent 100%);
+}
+
+.poster-art::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--gradient-poster-scrim);
+}
+
+.poster-art.is-wide {
+  aspect-ratio: 16 / 9;
+}
+
+.poster-art-title {
+  position: absolute;
+  z-index: 1;
+  top: 9cqw;
+  right: 8cqw;
+  max-block-size: 88cqw;
+  overflow: hidden;
+  /* 底部渐隐，防止长标题延伸到浅色底块或折成两列 */
+  mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+  writing-mode: vertical-rl;
+  font-family: var(--font-serif);
+  font-size: 13cqw;
+  font-weight: 900;
+  line-height: 1.08;
+  letter-spacing: 0.05em;
+  color: color-mix(in srgb, var(--c1) 45%, var(--color-text));
+  text-shadow: 0 0.3cqw 2.5cqw var(--color-poster-shadow);
+}
+
+/* 小缩略图上的竖排标题只剩噪点，直接不画 */
+@container (max-width: 96px) {
+  .poster-art-title {
+    display: none;
+  }
+}
+
+/* 宽卡片的剧名由卡片浮层展示，海报上不再重复，避免压到播放钮 */
+.poster-art.is-wide .poster-art-title {
+  display: none;
+}
+
+.poster-art-studio {
+  position: absolute;
+  z-index: 1;
+  top: 8cqw;
+  left: 7cqw;
+  font-size: 5.5cqw;
+  letter-spacing: 0.3em;
+  color: var(--color-poster-studio);
+}
+
+.poster-art.is-wide .poster-art-studio {
+  display: none;
+}
+
+/* 原版角标：左下，白 90% */
+.poster-badge {
+  position: absolute;
+  z-index: 1;
+  left: 6cqw;
+  bottom: 5cqw;
+  font-size: var(--text-small);
+  color: var(--color-poster-badge);
+}
+
+/* 原版排名徽标：黑 68% 圆 + 奖牌色涂鸦圈，第 1 名带皇冠 */
+.rank-badge {
+  position: absolute;
+  z-index: 2;
+  top: 5cqw;
+  left: 5cqw;
+  display: grid;
+  place-items: center;
+  width: 3.25rem;
+  height: 3.25rem;
+  border-radius: 48% 52% 46% 54%;
+  background: var(--color-rank-badge);
+  border: 0.18rem solid var(--color-glass-border);
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+  font-weight: var(--weight-heavy);
+  transform: rotate(-6deg);
+}
+
+.rank-badge.is-gold {
+  top: calc(5cqw + 0.9rem);
+  border-color: var(--color-gold);
+  color: var(--color-gold);
+}
+
+.rank-badge.is-silver {
+  border-color: var(--color-silver);
+  color: var(--color-silver);
+}
+
+.rank-badge.is-bronze {
+  border-color: var(--color-bronze);
+  color: var(--color-bronze);
+}
+
+.rank-crown {
+  position: absolute;
+  top: -1.15rem;
+  font-size: var(--text-small);
+  color: var(--color-gold);
+}
+
+/* 有排名徽标时让出左上角 */
+.poster-art:has(.rank-badge) .poster-art-studio {
+  display: none;
+}
+
+/* ---------- 海报卡 ---------- */
+.poster-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  width: var(--poster-width);
+}
+
+.poster-title {
+  margin-top: 0.4rem;
+  overflow: hidden;
+  font-size: var(--text-meta);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.poster-meta {
+  font-size: var(--text-small);
+  color: var(--color-text-secondary);
+}
+
+.poster-card.is-focused .poster-art {
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+.poster-card.is-focused .poster-title {
+  color: var(--color-accent);
+}
+
+/* ---------- 继续观看卡（16:9） ---------- */
+.continue-card {
+  position: relative;
+  display: block;
+  width: var(--wide-card-width);
+}
+
+.continue-card .poster-art {
+  border-radius: var(--radius-card);
+}
+
+.continue-overlay {
+  position: absolute;
+  z-index: 1;
+  inset: auto 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: var(--space-md) var(--space-lg);
+}
+
+.continue-title {
+  overflow: hidden;
+  font-size: var(--text-body);
+  font-weight: var(--weight-bold);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.continue-meta {
+  font-size: var(--text-small);
+  color: var(--color-poster-meta);
+}
+
+.continue-play {
+  position: absolute;
+  z-index: 1;
+  top: var(--space-md);
+  right: var(--space-md);
+  display: grid;
+  place-items: center;
+  width: 3.5rem;
+  height: 3.5rem;
+  border-radius: 50%;
+  background: var(--gradient-play);
+  color: var(--color-on-accent);
+  opacity: 0;
+  transition: opacity var(--duration) var(--ease);
+}
+
+.continue-card.is-focused .poster-art,
+.continue-card.is-focused .continue-overlay {
+  transform: scale(var(--focus-scale));
+}
+
+.continue-card.is-focused .poster-art {
+  box-shadow: var(--focus-glow);
+}
+
+.continue-card.is-focused .continue-play {
+  opacity: 1;
+}
+
+/* ---------- 横向货架 ---------- */
+.shelf {
+  margin-top: var(--space-lg);
+}
+
+.shelf-track {
+  display: flex;
+  gap: var(--space-lg);
+  margin: 0 -1.5rem;
+  padding: 1.25rem 1.5rem 1.5rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.shelf-track::-webkit-scrollbar {
+  display: none;
+}
+
+.shelf-track > li {
+  display: flex;
+  flex: none;
+}
+
+/* 行尾「全部」卡片 */
+.shelf-more {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-sm);
+  width: 9rem;
+  border-radius: var(--radius-poster);
+  background: var(--color-card);
+  border: 1px dashed var(--color-card-border);
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+/* 海报货架里只与海报等高，不伸进下方的标题 / 信息行 */
+.shelf-track:has(.poster-card) .shelf-more {
+  align-self: flex-start;
+  height: calc(var(--poster-width) * 4 / 3);
+}
+
+.shelf-more-icon {
+  display: grid;
+  place-items: center;
+  width: 4rem;
+  height: 4rem;
+  border-radius: 50%;
+  background: var(--color-glass);
+}
+
+.shelf-more.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+/* 网格（找剧结果、收藏、搜索结果共用） */
+.poster-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, var(--poster-width));
+  gap: var(--space-xl) var(--space-lg);
+  padding: 1.25rem 0.5rem;
+}

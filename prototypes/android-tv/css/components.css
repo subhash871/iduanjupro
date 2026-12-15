@@ -1,0 +1,246 @@
+/* 通用控件：按钮、Chip、顶部文字 Tab、区块标题、列表行、开关、标签、进度条、空状态。
+ * 焦点规则（电视端）：聚焦 = 白底深字反色 + 轻微放大；选中但未聚焦 = 原版 accentSoft + accent 描边。 */
+
+/* ---------- 按钮（原版胶囊：L 48dp） ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-sm);
+  height: var(--control-height);
+  padding: 0 2.25rem;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  transition: transform var(--duration-fast) var(--ease), box-shadow var(--duration) var(--ease);
+}
+
+.btn .icon {
+  width: 2.25rem;
+  height: 2.25rem;
+}
+
+.btn.is-primary {
+  background: var(--color-accent-soft);
+  border: 1px solid var(--color-accent-strong-line);
+  color: var(--color-accent);
+}
+
+/* 聚焦时才用实心荧光绿：未聚焦的高饱和实心按钮在 3 米外比白底焦点更抢眼 */
+.btn.is-primary.is-focused {
+  background: var(--gradient-play);
+  border-color: transparent;
+  color: var(--color-on-accent);
+}
+
+/* 原版详情页播放按钮：深色模式白底 */
+.btn.is-light {
+  background: var(--color-text);
+  color: var(--color-bg);
+}
+
+.btn.is-glass {
+  background: var(--color-glass);
+  border: 1px solid var(--color-glass-border);
+}
+
+.btn.is-danger {
+  background: var(--color-danger);
+  color: var(--color-on-accent);
+}
+
+.btn.is-focused {
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+.btn.is-glass.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+}
+
+.icon-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--control-height);
+  height: var(--control-height);
+  border-radius: 50%;
+  background: var(--color-glass);
+  border: 1px solid var(--color-glass-border);
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.icon-btn.is-active {
+  color: var(--color-favorite);
+}
+
+.icon-btn.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+.icon-btn.is-active.is-focused {
+  color: var(--color-favorite);
+}
+
+/* ---------- Chip（原版 32dp 胶囊，玻璃底 + 虚线 hairline） ---------- */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  height: var(--chip-height);
+  padding: 0 1.5rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-glass);
+  border: 1px dashed var(--color-hairline);
+  font-size: var(--text-meta);
+  white-space: nowrap;
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.chip.is-selected {
+  background: var(--color-accent-soft);
+  border: 1px solid var(--color-accent-strong-line);
+  color: var(--color-accent);
+  font-weight: var(--weight-bold);
+}
+
+.chip.is-focused {
+  background: var(--color-text);
+  border-color: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+.chip-count {
+  min-width: 1.75rem;
+  padding: 0 0.5rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-glass-border);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  text-align: center;
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+/* ---------- 顶部文字 Tab（选中：大号粗体 + 手绘 accent 下划线） ---------- */
+.top-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-md);
+}
+
+.top-tab {
+  position: relative;
+  padding: 0.25rem 1.1rem 0.6rem;
+  border-radius: var(--radius-card);
+  font-size: var(--text-tab);
+  color: var(--color-text-muted);
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.top-tab.is-selected {
+  font-size: var(--text-tab-active);
+  font-weight: var(--weight-heavy);
+  color: var(--color-text);
+}
+
+.top-tab.is-selected::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -0.35rem;
+  width: 4.25rem;
+  height: 0.9rem;
+  transform: translateX(-50%) rotate(-2deg);
+  background: var(--color-accent);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 34 7'%3E%3Cpath d='M2 4.6c5-2.6 11-3 16-1.6s9 1.6 14-1' fill='none' stroke='black' stroke-width='3.2' stroke-linecap='round'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.top-tab.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(var(--focus-scale));
+}
+
+/* 聚焦的白底胶囊与选中的 accent 波浪线会穿模，聚焦时隐藏波浪线 */
+.top-tab.is-focused::after {
+  display: none;
+}
+
+/* ---------- 区块标题（原版 19sp ExtraBold） ---------- */
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  margin-bottom: var(--space-sm);
+}
+
+.section-title {
+  font-size: var(--text-title);
+  font-weight: var(--weight-heavy);
+}
+
+/* ---------- 标签、进度条、空状态 ---------- */
+.tag {
+  padding: 0.3rem 0.85rem;
+  border-radius: var(--radius-tag);
+  background: var(--color-glass);
+  font-size: var(--text-small);
+  color: var(--color-text-secondary);
+}
+
+.progress {
+  display: block;
+  height: 0.4rem;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--color-glass-border);
+}
+
+.progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--color-accent);
+  transform: scaleX(var(--progress));
+  transform-origin: left center;
+}
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-md);
+  padding: var(--space-xxl) 0;
+  text-align: center;
+}
+
+.empty-icon {
+  display: grid;
+  place-items: center;
+  width: 6rem;
+  height: 6rem;
+  border-radius: 50%;
+  background: var(--color-glass);
+  color: var(--color-text-secondary);
+}
+
+.empty-title {
+  font-size: var(--text-title);
+  font-weight: var(--weight-bold);
+}
+
+.empty-message {
+  color: var(--color-text-secondary);
+}

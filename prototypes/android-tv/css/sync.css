@@ -1,0 +1,300 @@
+/* WebDAV 多端同步（左栏吸顶的操作区 + 右栏配置）与屏幕文字输入弹层。对应原版 WebDAVSyncScreen：
+ * IconWell 状态卡（accentSoft 底 + accent 图标）、Note 结果（成功 accent）、GlassButton 主按钮与三个玻璃按钮、dsCard 分组。 */
+.sync-layout {
+  display: grid;
+  grid-template-columns: 44rem minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-xxl);
+}
+
+/* ---------- 左栏 ---------- */
+.sync-aside {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+}
+
+.sync-title {
+  font-size: var(--text-display);
+  font-weight: var(--weight-heavy);
+}
+
+.sync-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  padding: var(--space-lg);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  border: 1px dashed var(--color-card-border);
+}
+
+.sync-status-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 5rem;
+  height: 5rem;
+  border-radius: 50%;
+  background: var(--color-accent-soft);
+  border: 1px solid var(--color-accent-line);
+  color: var(--color-accent);
+}
+
+.sync-status-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.sync-status-title {
+  font-size: var(--text-tab);
+  font-weight: var(--weight-bold);
+}
+
+/* 原版 maxLines = 2 */
+.sync-status-detail {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--text-meta);
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+}
+
+.sync-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.sync-now {
+  width: 100%;
+  height: 4.75rem;
+}
+
+/* 通栏按钮放大 1.08 会探出栏外、压住下方按钮，改用列表行的轻微放大 */
+.sync-now.is-focused {
+  transform: scale(1.02);
+}
+
+.sync-tools {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-sm);
+}
+
+/* 忙碌：主按钮图标转圈（加载态），三个玻璃按钮变暗，再按无效 */
+.sync-now.is-busy .icon {
+  animation: sync-spin 1s linear infinite;
+}
+
+.sync-tool.is-busy {
+  color: var(--color-text-tertiary);
+}
+
+.sync-note {
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-cell);
+  background: var(--color-accent-soft);
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  color: var(--color-accent);
+}
+
+.sync-note.is-error {
+  background: color-mix(in srgb, var(--color-danger) 14%, transparent);
+  color: var(--color-danger);
+}
+
+/* 继续看入口行尾的「接着看 ▶」 */
+.sync-resume {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: var(--text-meta);
+  font-weight: var(--weight-semibold);
+  color: var(--color-accent);
+}
+
+.list-row.is-focused .sync-resume,
+.sync-tool.is-busy.is-focused {
+  color: var(--color-elevated);
+}
+
+/* ---------- 右栏 ---------- */
+.sync-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xl);
+  padding-bottom: var(--space-xxl);
+}
+
+.sync-group,
+.sync-pulled {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.sync-group-title {
+  padding-left: var(--space-sm);
+  font-size: var(--text-meta);
+  font-weight: var(--weight-semibold);
+  color: var(--color-text-secondary);
+}
+
+.sync-footnote {
+  padding: 0 var(--space-sm);
+  font-size: var(--text-small);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+/* 配置字段：填写后小字字段名在上、值在下；空时只显示占位文字 */
+.sync-field-label {
+  font-size: var(--text-small);
+  color: var(--color-text-secondary);
+}
+
+.sync-field-value,
+.sync-field-placeholder {
+  overflow: hidden;
+  font-size: var(--text-body);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sync-field-value {
+  font-weight: var(--weight-semibold);
+}
+
+.sync-field-placeholder {
+  color: var(--color-text-tertiary);
+}
+
+.sync-field.is-focused .sync-field-label,
+.sync-field.is-focused .sync-field-placeholder {
+  color: var(--color-elevated);
+}
+
+/* ---------- 屏幕文字输入弹层：10 列键盘需要更宽的居中面板 ---------- */
+.sheet.is-center:has(.text-entry-keyboard) {
+  width: 72rem;
+}
+
+.text-entry-field {
+  display: flex;
+  align-items: center;
+  height: 4.75rem;
+  padding: 0 var(--space-lg);
+  border-radius: var(--radius-pill);
+  background: var(--color-bg);
+  border: 1px solid var(--color-accent-line);
+  font-size: var(--text-tab);
+}
+
+/* 内容过长时滚动这一层停在末尾，外层的左右留白不受影响 */
+.text-entry-track {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.15rem;
+  min-width: 0;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.text-entry-value {
+  font-weight: var(--weight-bold);
+}
+
+.text-entry-placeholder {
+  padding-left: var(--space-xs);
+  color: var(--color-text-tertiary);
+}
+
+.text-entry-caret {
+  flex: none;
+  width: 0.2rem;
+  height: 2.25rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+}
+
+.text-entry-keyboard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  padding: var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  border: 1px dashed var(--color-card-border);
+}
+
+.text-entry-row {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: var(--space-xs);
+}
+
+.text-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  height: 4.25rem;
+  border-radius: var(--radius-cell);
+  background: var(--color-glass);
+  border: 1px solid transparent;
+  font-size: var(--text-tab);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.text-key.is-action {
+  grid-column: span 2;
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.text-key.is-primary {
+  background: var(--gradient-play);
+  color: var(--color-on-accent);
+  font-weight: var(--weight-bold);
+}
+
+/* 「⇧ 大写」开启：原版选中胶囊 accentSoft + accent 描边 */
+.text-key.is-selected {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent-strong-line);
+  color: var(--color-accent);
+  font-weight: var(--weight-bold);
+}
+
+.text-key.is-focused {
+  background: var(--color-text);
+  border-color: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+@keyframes sync-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* 减少动态效果时不转圈，忙碌状态由按钮文案表达 */
+@media (prefers-reduced-motion: reduce) {
+  .sync-now.is-busy .icon {
+    animation: none;
+  }
+}

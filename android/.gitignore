@@ -1,0 +1,20 @@
+.gradle/
+build/
+local.properties
+*.keystore
+*.jks
+/captures
+.idea/
+*.iml
+.kotlin/
+.gradle/
+**/build/
+local.properties
+*.keystore
+*.jks
+.idea/
+*.iml
+.kotlin/
+captures/
+# IDE Kotlin output alongside sources; real module output lives in **/build/
+/core/bin/

@@ -1,0 +1,952 @@
+import AVFoundation
+import AVKit
+import MediaPlayer
+import Combine
+import UIKit
+
+@MainActor
+extension PlaybackCoordinator {
+    // MARK: Rate
+
+    func applyRate(_ rate: Double) {
+        if isLive {
+            if wantsPlayback, !interrupted, readyIndex != nil { engine.setRate(1.0) }
+            return
+        }
+        let r = Self.nearestStep(rate)
+        let clamped = min(r, engine.maxRate)
+        playbackRate = clamped
+        // AVPlayer only renders normal audio + full-frame video up to 2.0×; above 2.0× (`2.5×`, `3.0×`) seamlessly
+        // hand over to MPV (`libmpv` + `scaletempo2` + `framedrop=vo`) when in Auto mode so locked AVPlayer stays locked.
+        if clamped > 2.0, suppliedEngine == nil, engine.kind == .avplayer,
+           !PlayerEngineSettings.isLocked(),
+           !pipActive, !continuePiP, !backgrounded,
+           let i = current, readyIndex == i,
+           let src = openedSource ?? prepared[i],
+           !(attempts[i]?.engines.contains(.mpv) ?? false),
+           mpv?.supports(src) == true {
+            let pos = max(0, seekHold?.target ?? engine.currentTime)
+            if pos > 0.05 { carryPosition = (i, pos) }
+            activate(i)
+            return
+        }
+        if clamped > 2.0, suppliedEngine == nil, engine.kind == .avplayer, PlayerEngineSettings.preferred == .avplayer {
+            notice = "已锁定系统播放器，部分片源最高支持 2.0×"
+        }
+        if wantsPlayback, !interrupted, readyIndex != nil { engine.setRate(clamped) }
+    }
+
+    func lockRate(_ rate: Double) {
+        guard !isLive else { return }
+        let r = Self.nearestStep(rate)
+        lockedRate = r == 1.0 ? nil : r
+        UserDefaults.standard.set(r, forKey: "stv.player.rate")
+        applyRate(r)
+    }
+
+    func unlockRate() {
+        guard !isLive else { return }
+        lockedRate = nil
+        UserDefaults.standard.set(1.0, forKey: "stv.player.rate")
+        applyRate(1.0)
+    }
+
+    func setSleepTimer(_ mode: Int, onTriggered: ((String) -> Void)? = nil) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepMode = mode
+        onSleepTriggered = onTriggered
+        guard mode > 0 else { return }
+        sleepTimerTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(mode * 60)) } catch { return }
+            guard let self, self.sleepMode == mode else { return }
+            self.sleepMode = 0
+            self.sleepTimerTask = nil
+            self.setPaused(true)
+            self.onSleepTriggered?("定时关闭已暂停")
+        }
+    }
+
+    func restoreLockedOrNormal() {
+        applyRate(lockedRate ?? 1.0)
+    }
+
+    static func nearestStep(_ rate: Double) -> Double {
+        rateSteps.min(by: { abs($0 - rate) < abs($1 - rate) }) ?? 1.0
+    }
+
+    static func stepIndex(of rate: Double) -> Int {
+        let r = nearestStep(rate)
+        return rateSteps.firstIndex(of: r) ?? rateSteps.firstIndex(of: 1.0) ?? 0
+    }
+
+    static func formatRate(_ rate: Double) -> String {
+        if rate == Double(Int(rate)) { return "\(Int(rate))x" }
+        let s = String(format: "%.2f", rate)
+        return s.replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\\.$", with: "", options: .regularExpression) + "x"
+    }
+
+    // MARK: Activation
+
+    /// True when the latest episode change came from automatic next-episode advance (keeps playback chrome hidden).
+
+    func select(_ index: Int?, autoAdvance: Bool = false) {
+        guard let index, index != current, episodes.indices.contains(index) else { return }
+        if replay != nil {
+            replay = nil
+            if let i = current { streams[i] = nil; chosen[i] = nil; prepared[i] = nil }
+        }
+        lastAdvanceWasAuto = autoAdvance
+        current = index
+        wantsPlayback = true
+        transportPaused = false
+        activate(index)
+    }
+
+    /// Last frame of the episode being left, shown over the (cleared) video surface until the next one is
+    /// ready, so switching never flashes black.
+    /// Pre-decoded opening video frame (frame 0) of nearby episodes so swiping reveals real video frames
+    /// (Douyin-style) instead of a drama poster cover, and bridges the ~30 ms local-file open with zero flash.
+    /// The feed calls this once the swipe has settled on a ready episode.
+    func releaseHeldFrame() { if heldFrame != nil { heldFrame = nil } }
+
+    func activate(_ i: Int) {
+        guard i == current, episodes.indices.contains(i), observer != nil else { return }
+        startTimer()
+        save(force: true)
+        let token = UUID()
+        activation = token
+        seekTask?.cancel()
+        seekTask = nil
+        seekTaskID = nil
+        pendingSeekTarget = nil
+        watchdog?.cancel()
+        hasFirstFrame = false
+        waitingForMedia = wantsPlayback
+        steady = 0
+        blackScreenSeconds = 0
+        surfaceRecoveryAttempted = false
+        nextPrepared = false
+        if (attempts[i]?.failures ?? 0) == 0 { openedAt = Date() }
+        seekHold = nil
+        clockAnchor = nil
+        if let r = readyIndex, heldFrame == nil, let img = Self.snapshot(engine.surface) { heldFrame = (img, r) }
+        readyIndex = nil
+        openedSource = nil
+        openedContainer = .unknown
+        finaleEnded = false
+        if pipActive { continuePiP = true }
+        // A source/renderer reload can deactivate the shared session independently of this flag.
+        // The next play must acquire it again rather than trust the previous episode's value.
+        audioSessionActive = false
+        let releasingOtherProxy = prefetchTokens.contains { $0.key != i }
+        if engine.kind == .mpv, releasingOtherProxy {
+            // Stop MPV before releasing the previous episode's loopback proxy token so FFmpeg's readahead/reconnect
+            // loop never hits a dead 127.0.0.1 token and emits a spurious END_FILE error during episode swipe.
+            engine.stop()
+        } else {
+            engine.pause()
+        }
+        clock.update { $0 = PlaybackSample(duration: isLive ? 0 : Double(episodes[i].duration)) }
+        for k in tasks.keys where k != i && k != i + 1 {
+            tasks.removeValue(forKey: k)?.cancel()
+        }
+        for (k, tok) in prefetchTokens where k != i {
+            // Only the playing episode pre-buffers; others drop their proxy route + cache.
+            LocalHLSProxy.shared.release(tok); prefetchTokens[k] = nil; prepared[k] = nil
+        }
+        telemetry.prebuffer = nil
+        telemetry.subtitle = nil
+        for k in prepared.keys where abs(k - i) > 2 {
+            prepared[k] = nil
+            streams[k] = nil
+            chosen[k] = nil
+            resolvedAt[k] = nil
+        }
+        for k in firstFrames.keys where abs(k - i) > 2 {
+            firstFrames[k] = nil
+        }
+        errors[i] = nil
+        verifyTargets[i] = nil
+        let lease = backgrounded || pipActive ? PlaybackBackgroundLease() : nil
+        Task { [self] in
+            defer { lease?.end() }
+            guard activation == token else { return }
+            do {
+                let src = try await prepare(i)
+                #if DEBUG
+                if let delay = ProcessInfo.processInfo.environment["STV_PLAYER_LOAD_DELAY"].flatMap(Double.init), delay > 0 {
+                    try await Task.sleep(for: .seconds(delay))
+                }
+                if ProcessInfo.processInfo.environment["STV_PLAYER_LOAD_ERROR"] == "1" { throw URLError(.cannotOpenFile) }
+                #endif
+                guard activation == token else { return }
+                // a line of a dynamic source has its time for probing and opening as well
+                if series.source.isDynamic { armWatchdog(i, src: src, token: token) }
+                let container = await self.container(of: src, stream: chosen[i])
+                guard activation == token else { return }
+                openedSource = src
+                openedContainer = container
+                // Activate the playback audio session BEFORE initializing MPV (`ao=audiounit`) or loading/seeking
+                // an AVPlayerItem at `start > 0` (e.g. resuming from Favorites/History) so audio routing is live.
+                activateAudioSession()
+                guard let next = chooseEngine(i, src, container) else {
+                    playbackFailed(i, src: src, container: container, engine: PlayerEngineSettings.preferred, error: AVError(.formatUnsupported), stalled: false)
+                    return
+                }
+                if let av = next as? AVPlayerEngine { av.prefersLowLatency = isLive }
+                switchEngine(to: next)
+                audioOptions = []; subtitleOptions = []; audioSelected = nil; subtitleSelected = nil
+                externalSubtitles.attach(chosen[i]?.subtitles ?? [], lan: chosen[i]?.lan)
+                if case .file(let localURL) = src, firstFrames[i] == nil {
+                    Task { [weak self] in
+                        if let frame = await Self.extractFirstFrame(from: localURL) {
+                            await MainActor.run {
+                                guard let self, self.activation == token else { return }
+                                self.firstFrames[i] = frame
+                            }
+                        }
+                    }
+                }
+                thumbnails.attach(Self.thumbnailAsset(src, stream: chosen[i]))
+                var start: Double?
+                if !channelList, let p = LibraryStore.shared.progress(for: series), p.episodeIndex == i, p.seconds > 3,
+                   p.duration <= 0 || p.seconds < p.duration - 5 { start = p.seconds }
+                if let c = carryPosition, c.index == i, c.seconds > 0.05 { start = c.seconds }
+                carryPosition = nil
+                startPosition = start ?? 0
+                // Resuming: buffer from the resume point, not from the start of the file.
+                if let start, let tok = prefetchTokens[i], chosen[i]?.kind.isProgressiveMP4 != true {
+                    LocalHLSProxy.shared.setPosition(tok, start)
+                }
+                let title = detail?.title ?? series.title
+                next.onFailed = { [weak self, weak next] err in
+                    guard let self, let next, self.activation == token, self.engine === next else { return }
+                    self.playbackFailed(i, src: src, container: container, engine: next.kind, error: err)
+                }
+                next.onEnded = { [weak self, weak next] in
+                    guard let self, let next, self.activation == token, self.engine === next, self.current == i else { return }
+                    if self.reopenAfterEarlyEnd(i, next) { return }
+                    if self.replay != nil {
+                        self.notice = "回看结束，已返回直播"
+                        self.backToLive()
+                        return
+                    }
+                    if self.isLive {
+                        // A live source that "ends" dropped its connection: reconnect twice, then treat it as dead.
+                        var a = self.attempts[i] ?? Attempts()
+                        if a.failures < 2 {
+                            a.failures += 1
+                            self.attempts[i] = a
+                            self.activate(i)
+                        } else {
+                            self.playbackFailed(i, src: src, container: container, engine: next.kind, error: URLError(.networkConnectionLost))
+                        }
+                        return
+                    }
+                    if self.sleepMode == -1 {
+                        self.sleepMode = 0
+                        self.setPaused(true)
+                        self.onSleepTriggered?("本集已播完，定时暂停")
+                        return
+                    }
+                    if self.wantsPlayback, i + 1 < self.episodes.count, self.autoNext {
+                        self.select(i + 1, autoAdvance: true)
+                    } else if self.wantsPlayback, i + 1 >= self.episodes.count, self.autoNextDrama, !self.series.source.isLongVideo, self.sourceResolver == nil {
+                        self.setPaused(true)
+                        self.finaleEnded = true
+                    } else {
+                        self.setPaused(true)
+                    }
+                }
+                // Tell the core what a nameless address carries (the panel keeps comparing the untouched `chosen`).
+                var opened = chosen[i]
+                if case .remote(let u, _) = src, MediaContainer.of(u, stream: opened) == .unknown, let mime = container.mime { opened?.format = mime }
+                if next.kind == .mpv { MPVPlayerEngine.loadTimeout = hasAlternative(i, src: src) ? (series.source.isDynamic ? patience : 10) : 25 }
+                do {
+                    try await next.load(src, stream: opened, start: start, title: title)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard activation == token else { return }
+                    var silent = false
+                    if series.source.isDynamic, let f = error as? MPVPlayerEngine.Failure, case .timeout = f { silent = true }
+                    playbackFailed(i, src: src, container: container, engine: next.kind, error: error, stalled: silent)
+                    return
+                }
+                guard activation == token else { return }
+                #if DEBUG
+                NSLog("%@", "[STV] item prepared engine=\(next.kind.short) src=\(String(describing: src).prefix(120))")
+                #endif
+                next.muted = muted
+                readyIndex = i
+                if continuePiP { engine.setPiPActive(true) }
+                refreshPiP()
+                if wantsPlayback, !interrupted { play() }
+                waitingForMedia = wantsPlayback && !interrupted && !next.hasRenderedFrame
+                if !series.source.isDynamic { armWatchdog(i, src: src, token: token) }
+                if pipActive, engine.pipIdentity == pipIdentity { continuePiP = false }
+                scheduleShortDramaPrefetch(after: i, token: token)
+                if Catalog.effectiveSource(for: series.source) == .hongguo {
+                    // Warm play URLs for the next few episodes (180 s cache) so swipes resolve instantly.
+                    let next = episodes.indices.filter { $0 > i && $0 <= i + 3 }.map { episodes[$0].vid }
+                    Task { await HongguoClient.shared.prefetch(vids: next) }
+                }
+                publishNowPlaying()
+            } catch {
+                guard activation == token, !(error is CancellationError) else { return }
+                // Resolving failed (dead line, parser down): the same episode on another line may be fine.
+                if error.verifyTarget == nil, switchLine(after: i) { return }
+                errors[i] = (error as NSError).domain == NSURLErrorDomain ? Self.failureText(error) : error.localizedDescription
+                verifyTargets[i] = error.verifyTarget
+                cancelPiPHandover()
+            }
+        }
+    }
+
+    // MARK: Failover
+
+    /// Says what a source carries; reads its first bytes only when neither the source nor the URL tells.
+    func container(of src: Source, stream: HGStream?) async -> MediaContainer {
+        switch src {
+        case .file(let u), .direct(let u):
+            let c = MediaContainer.from(url: u)
+            return c == .unknown ? .mp4 : c
+        case .stream(_, let s): return URL(string: s).map { MediaContainer.of($0, stream: stream) } ?? .unknown
+        case .remote(let u, let headers):
+            let known = MediaContainer.of(u, stream: stream)
+            if known != .unknown { return known }
+            if let p = probed[u.absoluteString] { return p }
+            let found = await MediaContainer.probe(u, headers: headers, lan: stream?.lan)
+            probed[u.absoluteString] = found
+            return found
+        }
+    }
+
+    /// Seconds to the first frame. Short for dynamic short-drama/TVBox sources; long-video overseas CDNs get 15 s.
+    var patience: Double { isLive ? 6 : (series.source.isLongVideo ? 15 : (series.source.isDynamic ? 8 : 15)) }
+
+    /// No frame after a while: move on instead of leaving a spinner. A user pause, an interruption or background time never
+    /// counts as a stall.
+    func armWatchdog(_ i: Int, src: Source, token: UUID) {
+        watchdog?.cancel()
+        let patience = patience
+        watchdog = Task { @MainActor [weak self] in
+            var waited = 0.0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !Task.isCancelled, self.activation == token, !self.hasFirstFrame else { return }
+                guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
+                waited += 0.5
+                guard waited >= patience else { continue }
+                if waited >= 30 || self.hasAlternative(i, src: src) {
+                    self.playbackFailed(i, src: src, container: self.openedContainer, engine: self.engine.kind, error: URLError(.timedOut), stalled: true)
+                    return
+                }
+            }
+        }
+    }
+
+    func hasAlternative(_ i: Int, src: Source) -> Bool {
+        if canTryOtherEngine(i, src, openedContainer) { return true }
+        let a = attempts[i] ?? Attempts()
+        guard a.switches < Self.maxAutoSwitches else { return false }
+        return nextStream(i) != nil || nextLine(i) != nil || !series.source.isDynamic && Self.canBypassProxy(src, stream: chosen[i]) && !bypassProxy.contains(i)
+    }
+
+    /// The address is older than this opening (prepared ahead, another 画质) or than a minute: it may simply have expired, and a
+    /// fresh one is worth a try before anything else is given up.
+    func refreshAddress(_ i: Int) -> Bool {
+        guard series.source.isDynamic, sourceResolver == nil, replay == nil, let at = resolvedAt[i],
+              at < openedAt || Date().timeIntervalSince(at) > 60 else { return false }
+        dropAddress(i)
+        attempts[i]?.engines = []
+        activate(i)
+        return true
+    }
+
+    /// Forgets where an episode was found, but not which of its streams was playing.
+    func dropAddress(_ i: Int) {
+        if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
+        tasks.removeValue(forKey: i)?.cancel()
+        prepared[i] = nil
+        resolvedAt[i] = nil
+        wanted[i] = chosen[i]?.id ?? wanted[i]
+        chosen[i] = nil
+    }
+
+    /// MPV reports a connection that died as the end of the file: it is reopened where it stopped instead of moving on. A file
+    /// that really is shorter than it claims ends at the same place again.
+    func reopenAfterEarlyEnd(_ i: Int, _ core: PlayerEngine) -> Bool {
+        let at = core.currentTime, end = core.duration
+        guard core.kind == .mpv, !isLive, Self.endsEarly(at: at, of: end), earlyEnd.map({ $0.index != i || abs($0.at - at) > 5 }) ?? true else { return false }
+        earlyEnd = (i, at)
+        attempts[i, default: Attempts()].failures += 1
+        if attempts[i, default: Attempts()].failures > Self.maxFailures {
+            fail(i, error: URLError(.networkConnectionLost), stalled: false)
+        } else {
+            carryPosition = (i, at)
+            activate(i)
+        }
+        return true
+    }
+
+    nonisolated static func endsEarly(at: Double, of end: Double) -> Bool { end > 0 && at.isFinite && at < end - max(10, end * 0.03) }
+
+    func nextStream(_ i: Int, preferLowerThan failed: HGStream? = nil) -> HGStream? {
+        guard let all = streams[i], all.count > 1 else { return nil }
+        let tried = attempts[i]?.streams ?? []
+        let candidates = all.filter { $0 != chosen[i] && !tried.contains($0.id) }
+        guard !candidates.isEmpty else { return nil }
+        if let failed {
+            let failedRank = PlayerEngineSettings.resolutionRank(failed)
+            if failedRank > 0 {
+                let lower = candidates
+                    .filter { let r = PlayerEngineSettings.resolutionRank($0); return r > 0 && r < failedRank }
+                    .sorted { PlayerEngineSettings.resolutionRank($0) > PlayerEngineSettings.resolutionRank($1) }
+                if let bestLower = lower.first { return bestLower }
+            }
+        }
+        return candidates.first
+    }
+
+    func nextLine(_ i: Int) -> Int? {
+        guard lines.count > 1 else { return nil }
+        let tried = attempts[i]?.lines ?? []
+        return lines.indices.first { $0 != lineIndex && !tried.contains($0) && lines[$0].episodes.indices.contains(i) }
+    }
+
+    @discardableResult private func switchLine(after i: Int) -> Bool {
+        var a = attempts[i] ?? Attempts()
+        guard a.switches < Self.maxAutoSwitches, let next = nextLine(i) else { return false }
+        a.switches += 1
+        a.lines.insert(lineIndex)
+        a.streams = []; a.engines = []
+        attempts[i] = a
+        notice = "「\(lines[lineIndex].name)」不可用，已切换到「\(lines[next].name)」"
+        selectLine(next, automatic: true)
+        return true
+    }
+
+    /// Pre-downloads and decrypts the immediate next short-drama episode to local disk so episode transitions
+    /// open from `.file(...)` immediately without network stall, avoiding duplicate proxy downloads.
+    func scheduleShortDramaPrefetch(after i: Int, token: UUID) {
+        mediaPrefetchTask?.cancel()
+        mediaPrefetchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.series.source.isLongVideo, self.sourceResolver == nil {
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, self.activation == token else { return }
+                let target = i + 1
+                guard self.episodes.indices.contains(target) else { return }
+                if self.chosen[target] == nil {
+                    let ep = self.episodes[target]
+                    let preferredId = SitePrefs.preferredStream[self.series.id]
+                    let wantedId = self.wanted[target]
+                    if let r = try? await Catalog.resolve(self.series, ep),
+                       let best = r.streams.first(where: { $0.id == wantedId }) ?? r.streams.first(where: { $0.id == preferredId }) ?? r.streams.first {
+                        guard !Task.isCancelled, self.activation == token else { return }
+                        self.streams[target] = r.streams
+                        self.chosen[target] = best
+                        self.resolvedAt[target] = Date()
+                        if let dm = r.danmaku, !dm.isEmpty { self.danmakuURL[target] = dm }
+                    }
+                }
+                guard !Task.isCancelled, self.activation == token, let stream = self.chosen[target] else { return }
+                if stream.kind == .mp4Cenc || (stream.kind == .mp4Clear && !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://")) {
+                    let vid = self.episodes[target].vid
+                    if let local = try? await EpisodePlaybackLoader.playableFile(vid: vid, stream: stream, direct: self.prefersDirectSource) {
+                        guard !Task.isCancelled, self.activation == token else { return }
+                        if let oldTok = self.prefetchTokens.removeValue(forKey: target) {
+                            LocalHLSProxy.shared.release(oldTok)
+                        }
+                        self.prepared[target] = .file(local)
+                        if self.firstFrames[target] == nil, let frame = await Self.extractFirstFrame(from: local) {
+                            guard !Task.isCancelled, self.activation == token else { return }
+                            self.firstFrames[target] = frame
+                        }
+                    }
+                } else {
+                    _ = try? await self.prepare(target)
+                }
+            } else if !self.series.source.isTVBox, self.episodes.indices.contains(i + 1) {
+                // TVBox waits until the end is near (`tick`): resolving may need a hidden browser
+                _ = try? await self.prepare(i + 1)
+            }
+        }
+    }
+
+    private nonisolated static func extractFirstFrame(from url: URL) async -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        guard let cg = try? await gen.image(at: .zero).image else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    nonisolated static func streamHost(src: Source, stream: HGStream?) -> String {
+        if let raw = stream?.url, let u = URL(string: raw), let h = u.host, !h.isEmpty, h != "127.0.0.1", h != "localhost" {
+            return h.lowercased()
+        }
+        let u: URL? = {
+            switch src {
+            case .file: return nil
+            case .direct(let u), .remote(let u, _): return u
+            case .stream(_, let s): return URL(string: s)
+            }
+        }()
+        if let h = u?.host, !h.isEmpty, h != "127.0.0.1", h != "localhost" { return h.lowercased() }
+        return ""
+    }
+
+    private func engineOrder(for i: Int, src: Source, container: MediaContainer, preferred: PlayerEngineKind = PlayerEngineSettings.preferred) -> [PlayerEngineKind] {
+        if preferred == .auto, !isLive, playbackRate > 2.0, !pipActive, !continuePiP, !backgrounded {
+            return [.mpv, .avplayer]
+        }
+        let stream = chosen[i]
+        let preferMPV = preferred == .auto && PlayerEngineSettings.shouldPreferMPVFromMemory(
+            sourceKey: series.source.rawValue,
+            host: Self.streamHost(src: src, stream: stream),
+            stream: stream
+        )
+        return PlayerEngineSettings.order(container, preferred: preferred, stream: stream, preferMPV: preferMPV)
+    }
+
+    /// First core of the preferred order that takes the source and has not failed on it (see `PlayerEngineSettings.order`).
+    /// Returns `nil` when the user locked a core that cannot open `src` (so failover downgrades or errors without crossing cores).
+    func chooseEngine(_ i: Int, _ src: Source, _ container: MediaContainer) -> PlayerEngine? {
+        if let suppliedEngine { return suppliedEngine }
+        let failed = attempts[i]?.engines ?? []
+        let preferred = PlayerEngineSettings.preferred
+        let order = engineOrder(for: i, src: src, container: container, preferred: preferred)
+        for kind in order where !failed.contains(kind) {
+            if kind == .avplayer { return av }
+            if let m = mpv, m.supports(src) { return m }
+        }
+        return preferred == .auto ? av : nil
+    }
+
+    func canTryOtherEngine(_ i: Int, _ src: Source, _ container: MediaContainer) -> Bool {
+        guard suppliedEngine == nil else { return false }
+        let preferred = PlayerEngineSettings.preferred
+        guard !PlayerEngineSettings.isLocked(preferred) else { return false }
+        let failed = attempts[i]?.engines ?? []
+        return engineOrder(for: i, src: src, container: container, preferred: preferred).contains { kind in
+            guard !failed.contains(kind) else { return false }
+            return kind == .avplayer || (mpv?.supports(src) ?? false)
+        }
+    }
+
+    func switchEngine(to next: PlayerEngine) {
+        if next !== engine {
+            engine.onFailed = nil; engine.onEnded = nil
+            engine.onPlaybackRequested = nil
+            engine.stop()
+            engine = next
+        }
+        engine.fill = fill
+        bindTransportRequests(engine)
+        if engineKind != next.kind { engineKind = next.kind }
+    }
+
+    /// Fallback ladder: the other core on the same source → a fresh address → straight from the CDN (loopback-proxied source,
+    /// fresh resolve) → next stream (画质 / 播放源) → next 线路 → error with the code. When AVPlayer stalls before showing a frame,
+    /// MPVKit still gets one chance on the same source before refreshing or switching lines.
+    func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
+        let hadFirstFrame = hasFirstFrame
+        readyIndex = nil
+        hasFirstFrame = false
+        waitingForMedia = false
+        watchdog?.cancel()
+        var a = attempts[i] ?? Attempts()
+        a.engines.insert(kind)
+        a.failures += 1
+        attempts[i] = a
+        #if DEBUG
+        NSLog("%@", "[STV] playback failed engine=\(kind.short) stalled=\(stalled) \(error?.localizedDescription ?? "-")")
+        #endif
+        guard a.failures <= Self.maxFailures else { return fail(i, error: error, stalled: stalled) }
+        let loopback = Self.isLoopback(src)
+        // Loopback `-1004` / `-1005` or a torn-down local listener means our local proxy lost its socket (e.g. after
+        // backgrounding), NOT that the upstream CDN is dead. Heal the listener and rebuild the proxy route first.
+        if loopback {
+            let ns = error as NSError?
+            let under = ns?.userInfo[NSUnderlyingErrorKey] as? NSError
+            let code = (ns?.domain == NSURLErrorDomain ? ns?.code : under?.code) ?? 0
+            let connError = code == NSURLErrorCannotConnectToHost || code == NSURLErrorNetworkConnectionLost
+            let staleLocalHLS: Bool = {
+                if case .direct(let u) = src { return !LocalHLSProxy.shared.isLiveProxyURL(u) }
+                return false
+            }()
+            if connError || staleLocalHLS {
+                if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
+                if case .direct(let u) = src, LocalHLSProxy.token(of: u.absoluteString) != nil {
+                    _ = LocalHLSProxy.shared.ensureListening()
+                    if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
+                    prepared[i] = nil
+                    attempts[i]?.engines = []
+                    let pos = max(0, seekHold?.target ?? engine.currentTime)
+                    if !isLive, pos > 0.05 { carryPosition = (i, pos) }
+                    activate(i)
+                    return
+                }
+            }
+        }
+        let preferred = PlayerEngineSettings.preferred
+        let locked = PlayerEngineSettings.isLocked(preferred)
+        let sourceDead = !loopback && Self.sourceIsDead(error)
+        let decoderFailed = !sourceDead && Self.isDecoderFailure(error)
+        let avStalledBeforeFirstFrame = stalled && kind == .avplayer && !hadFirstFrame
+        if !locked, kind == .avplayer, !sourceDead, (decoderFailed || avStalledBeforeFirstFrame) {
+            PlayerEngineSettings.rememberAVPlayerDecoderFailure(
+                sourceKey: series.source.rawValue,
+                host: Self.streamHost(src: src, stream: chosen[i]),
+                stream: chosen[i]
+            )
+        }
+        if (!stalled && !sourceDead) || avStalledBeforeFirstFrame, canTryOtherEngine(i, src, container) {
+            let pos = max(0, seekHold?.target ?? engine.currentTime)
+            if !isLive, pos > 0.05 { carryPosition = (i, pos) }
+            activate(i)
+            return
+        }
+        if !stalled && !decoderFailed, refreshAddress(i) { return }
+        // a dynamic source that is silent or gone is so without the proxy as well
+        let hopeless = series.source.isDynamic && (stalled || sourceDead && hasAlternative(i, src: src))
+        if !decoderFailed, !hopeless, Self.canBypassProxy(src, stream: chosen[i]), !bypassProxy.contains(i) {
+            bypassProxy.insert(i)
+            // If a spider/source tagged an extensionless URL as HLS but the HLS proxy failed (e.g. upstream
+            // actually returned MP4/FLV), drop the stale HLS format hint so direct playback sniffs the real media.
+            if var cur = chosen[i], MediaContainer.from(mime: cur.format) == .hls,
+               let rawURL = URL(string: cur.url) ?? TVBoxUrl.url(cur.url),
+               MediaContainer.from(url: rawURL) != .hls {
+                cur.format = nil
+                chosen[i] = cur
+            }
+            dropAddress(i)
+            attempts[i]?.engines = []
+            activate(i)
+            return
+        }
+        let failedStream = chosen[i]
+        if a.switches < Self.maxAutoSwitches, let next = nextStream(i, preferLowerThan: (decoderFailed || locked) ? failedStream : nil) {
+            a.switches += 1
+            a.engines = []
+            if let c = failedStream { a.streams.insert(c.id) }
+            attempts[i] = a
+            let nextLabel = next.quality ?? "其他画质"
+            if decoderFailed || (locked && !sourceDead && !stalled) {
+                let prevLabel = failedStream?.quality ?? (PlayerEngineSettings.isHighResolution4K(failedStream) ? "4K" : "当前画质")
+                notice = "\(prevLabel) 当前播放器不支持，已自动切换至 \(nextLabel)"
+            } else {
+                notice = "播放失败，已切换到「\(nextLabel)」"
+            }
+            choose(next, for: i, automatic: true)
+            return
+        }
+        if switchLine(after: i) { return }
+        fail(i, error: error, stalled: stalled, lockedDecoderMismatch: locked && suppliedEngine == nil && (decoderFailed || (!sourceDead && !stalled)))
+    }
+
+    func fail(_ i: Int, error: Error?, stalled: Bool, lockedDecoderMismatch: Bool = false) {
+        activation = UUID()   // whatever is still opening does not matter any more
+        readyIndex = nil
+        hasFirstFrame = false
+        waitingForMedia = false
+        if stalled { engine.stop() } else { engine.pause() }
+        let at = resolvedAt[i]
+        dropAddress(i)
+        // another 画质 may be picked from the list that is still there
+        resolvedAt[i] = at
+        wanted[i] = nil
+        if lockedDecoderMismatch {
+            errors[i] = "当前已锁定\(PlayerEngineSettings.preferred.label)，暂不支持该画质或格式（可在设置中切回「自动」）"
+        } else {
+            errors[i] = stalled ? "长时间没有画面，请换一个画质或线路" : Self.failureText(error)
+        }
+        cancelPiPHandover()
+    }
+
+    /// The address itself is gone (DNS, refused, offline, 401/403/404): another core would ask the same server the same question.
+    /// Timeouts and generic bad-server-response (`Range: bytes=0-1` 400/416 rejections on AVPlayer) are intentionally excluded
+    /// so MPVKit's FFmpeg demuxer can still attempt the same source once.
+    nonisolated static func sourceIsDead(_ e: Error?) -> Bool {
+        guard let ns = e as NSError? else { return false }
+        let dead: Set<Int> = [NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed, NSURLErrorCannotConnectToHost,
+                              NSURLErrorNotConnectedToInternet, NSURLErrorFileDoesNotExist,
+                              NSURLErrorNoPermissionsToReadFile, NSURLErrorUserAuthenticationRequired,
+                              -12660 /* HTTP 403 */, -12661 /* HTTP 401 */, -12938 /* HTTP 404 */]
+        if ns.domain == NSURLErrorDomain || ns.domain == "CoreMediaErrorDomain", dead.contains(ns.code) { return true }
+        return (ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { sourceIsDead($0) } ?? false
+    }
+
+    /// True when the error clearly indicates video/container decode incompatibility rather than network/CDN failure.
+    nonisolated static func isDecoderFailure(_ e: Error?) -> Bool {
+        guard let ns = e as NSError? else { return false }
+        if ns.domain == AVFoundationErrorDomain {
+            let avDecodeCodes: Set<Int> = [
+                AVError.decoderNotFound.rawValue,
+                AVError.decoderTemporarilyUnavailable.rawValue,
+                AVError.formatUnsupported.rawValue,
+                AVError.fileFormatNotRecognized.rawValue,
+                AVError.decodeFailed.rawValue,
+                AVError.undecodableMediaData.rawValue,
+            ]
+            if avDecodeCodes.contains(ns.code) { return true }
+        }
+        if ns.domain == "CoreMediaErrorDomain" {
+            let cmDecodeCodes: Set<Int> = [-12909, -12911, -12912, -12913, -12915, -12894, -12780]
+            if cmDecodeCodes.contains(ns.code) { return true }
+        }
+        return (ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { isDecoderFailure($0) } ?? false
+    }
+
+    #if DEBUG
+    func simulateWatchdogStallForTesting() {
+        guard let i = current, let src = openedSource ?? prepared[i] else { return }
+        playbackFailed(i, src: src, container: openedContainer, engine: engine.kind, error: URLError(.timedOut), stalled: true)
+    }
+    #endif
+
+    /// 重试 from the error card: start over with everything allowed again.
+    func retry(_ i: Int) {
+        attempts[i] = nil
+        bypassProxy.remove(i)
+        prepared[i] = nil
+        activate(i)
+    }
+
+    /// What the video surface shows right now (Metal / sample-buffer layers included).
+    static func snapshot(_ v: UIView) -> UIImage? {
+        guard v.bounds.width > 0, v.bounds.height > 0, v.window != nil else { return nil }
+        let f = UIGraphicsImageRendererFormat.preferred(); f.opaque = true
+        return UIGraphicsImageRenderer(bounds: v.bounds, format: f).image { _ in
+            _ = v.drawHierarchy(in: v.bounds, afterScreenUpdates: false)
+        }
+    }
+
+    /// Scrub thumbnails come from a separate AVURLAsset (any core): files and progressive MP4s only.
+    static func thumbnailAsset(_ src: Source, stream: HGStream?) -> AVAsset? {
+        switch src {
+        case .file(let u): return AVURLAsset(url: u)
+        case .direct(let u):
+            guard u.path.hasSuffix(".mp4") else { return nil }
+            return AVURLAsset(url: u, options: mp4AssetOptions())
+        case .remote:
+            // Never open a competing second connection to a remote CDN MP4 (breaks single-connection rate-limited CDNs like 91Porn).
+            return nil
+        case .stream(let loader, let s):
+            guard let u = URL(string: s), !MPVPlayerEngine.isPlaylist(u) else { return nil }
+            return AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": loader.headers])
+        }
+    }
+
+    func prepare(_ i: Int) async throws -> Source {
+        if series.source.isDynamic, sourceResolver == nil, replay == nil, let at = resolvedAt[i], Date().timeIntervalSince(at) > Self.addressLifetime { dropAddress(i) }
+        if let source = prepared[i] {
+            if case .file(let url) = source, !FileManager.default.fileExists(atPath: url.path) {
+                prepared[i] = nil
+            } else if case .direct(let url) = source, !LocalHLSProxy.shared.isLiveProxyURL(url) {
+                prepared[i] = nil
+                prefetchTokens[i] = nil
+            } else { return source }
+        }
+        if let t = tasks[i] { return try await t.value }
+        let ep = episodes[i]
+        let series = self.series
+        let want = chosen[i], wantedId = wanted[i]
+        let preferredId = SitePrefs.preferredStream[series.id]
+        let bypass = bypassProxy.contains(i)
+        let task = Task<Source, Error> { [weak self] in
+            if let resolve = self?.sourceResolver {
+                let source = try await resolve(i)
+                if case .direct(let url) = source, let token = LocalHLSProxy.token(of: url.absoluteString) {
+                    guard !Task.isCancelled, let self else { LocalHLSProxy.shared.release(token); throw CancellationError() }
+                    if let old = self.prefetchTokens[i], old != token { LocalHLSProxy.shared.release(old) }
+                    self.prefetchTokens[i] = token
+                }
+                return source
+            }
+            var stream = want
+            if stream == nil {
+                let r: HGResolvedVideo
+                do {
+                    r = try await Catalog.resolve(series, ep)
+                } catch {
+                    if ep.vid.hasPrefix("v1_") {
+                        await MainActor.run { Catalog.invalidate(seriesID: series.id) }
+                    }
+                    throw error
+                }
+                if let e = r.err, r.streams.isEmpty { throw ProviderError.upstream(e) }
+                guard let best = r.streams.first(where: { $0.id == wantedId }) ?? r.streams.first(where: { $0.id == preferredId }) ?? r.streams.first else { throw ProviderError.upstream("没有可用的视频流") }
+                try Task.checkCancellation()
+                self?.streams[i] = r.streams
+                self?.chosen[i] = best
+                self?.resolvedAt[i] = Date()
+                if let dm = r.danmaku, !dm.isEmpty { self?.danmakuURL[i] = dm }
+                stream = best
+            }
+            guard let s = stream else { throw ProviderError.upstream("没有可用的视频流") }
+            switch s.kind {
+            case .mp4Cenc:
+                // Already decrypted on disk → play the file. Otherwise stream-decrypt through the proxy; the
+                // whole-file download + decrypt is only the fallback (not streamable, or streaming failed once).
+                if let f = EpisodePlaybackLoader.cachedFile(vid: ep.vid, stream: s) { return .file(f) }
+                if !bypass, let src = await self?.cencStream(s, index: i) { return src }
+                return .file(try await EpisodePlaybackLoader.playableFile(vid: ep.vid, stream: s, direct: self?.prefersDirectSource ?? false))
+            case .mp4Clear where s.url.hasPrefix("tdfile://"):
+                // TDLib video: plain progressive file from the loopback proxy, downloaded window by window.
+                guard let ref = TDFileRef(s.url) else { throw ProviderError.invalid(s.url) }
+                let source = try await TDLibService.shared.streamSource()
+                guard let src = await self?.tdStream(ref, source: source, budget: BufferSettings.budget(for: series.source), index: i) else {
+                    throw ProviderError.upstream("本地播放代理启动失败")
+                }
+                return src
+            case .mp4Clear where s.url.hasPrefix("file://"):
+                // Downloaded (offline) Telegram video.
+                guard let u = URL(string: s.url) else { throw ProviderError.upstream("文件地址无效") }
+                return .file(u)
+            case .mp4Clear where bypass || Catalog.effectiveSource(for: series.source).pluginID != nil:
+                // Direct-declared plugins route progressive MP4 through loopback proxy (budget=0, direct=true)
+                // so AVPlayer/MPV bypasses system HTTP/SOCKS proxy; other plugin MP4s play directly.
+                if !bypass, self?.prefersDirectSource == true,
+                   let p = LocalHLSProxy.shared.mp4URL(s.url, headers: s.headers, budget: 0, direct: true),
+                   let pu = URL(string: p) {
+                    if let tok = LocalHLSProxy.token(of: p) {
+                        if let old = self?.prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+                        self?.prefetchTokens[i] = tok
+                    }
+                    return .direct(pu)
+                }
+                guard let u = URL(string: s.url) else { throw ProviderError.invalid(s.url) }
+                return .remote(u, s.headers)
+            case _ where series.source.isTVBox:
+                // Any container, any host, often token-bound to one connection: only 点播 HLS goes through the proxy
+                // (ad filter, pre-buffer); everything else is opened directly by whichever core handles it.
+                try await LanPolicy.check(s.url, lan: s.lan)
+                guard let u = URL(string: s.url) ?? TVBoxUrl.url(s.url) else { throw ProviderError.invalid(s.url) }
+                if !bypass, series.source.tvboxLiveUID == nil, s.key.isEmpty, MediaContainer.of(u, stream: s) == .hls {
+                    if let proxied = await self?.prebuffered(s, budget: BufferSettings.budget(for: series.source), index: i) { return proxied }
+                }
+                return .remote(u, s.headers)
+            case .mp4Clear, .hls, .hlsAES:
+                if s.kind == .mp4Clear, !series.source.isLongVideo,
+                   let f = EpisodePlaybackLoader.cachedFile(vid: ep.vid, stream: s) {
+                    return .file(f)
+                }
+                let budget = bypass ? 0 : BufferSettings.budget(for: series.source)
+                if budget > 0, let proxied = await self?.prebuffered(s, budget: budget, index: i) { return proxied }
+                if !bypass, s.kind == .hls || s.kind == .hlsAES {
+                    // Route HLS (clear & AES-128) through the loopback HTTP proxy so AVPlayer plays a standard
+                    // http://127.0.0.1 playlist (avoiding iOS 16 AVAssetResourceLoaderDelegate + custom-scheme crashes)
+                    // and MPVKit can also play encrypted HLS with custom headers.
+                    if LocalHLSProxy.token(of: s.url) != nil, let u = URL(string: s.url) {
+                        if LocalHLSProxy.shared.isLiveProxyURL(u) { return .direct(u) }
+                        if let rawUpstream = LocalHLSProxy.upstreamURL(of: s.url),
+                           let rebound = LocalHLSProxy.shared.playlistURL(rawUpstream, headers: s.headers, strip: true, budget: 0, hlsKey: s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }, inlineManifest: s.hlsManifest, direct: self?.prefersDirectSource ?? false),
+                           let ru = URL(string: rebound) {
+                            if let tok = LocalHLSProxy.token(of: rebound) {
+                                if let old = self?.prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+                                self?.prefetchTokens[i] = tok
+                            }
+                            return .direct(ru)
+                        }
+                    }
+                    let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
+                    if let p = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: 0, hlsKey: keyData, inlineManifest: s.hlsManifest, direct: self?.prefersDirectSource ?? false),
+                       let u = URL(string: p) {
+                        if let tok = LocalHLSProxy.token(of: p) {
+                            if let old = self?.prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+                            self?.prefetchTokens[i] = tok
+                        }
+                        return .direct(u)
+                    }
+                }
+                return .stream(HLSPlayback(headers: s.headers, keyHex: s.key), s.url)
+            }
+        }
+        tasks[i] = task
+        defer { if tasks[i] == task { tasks[i] = nil } }
+        let src = try await task.value
+        guard tasks[i] == task, !task.isCancelled else { throw CancellationError() }
+        prepared[i] = src
+        return src
+    }
+
+    private var prefersDirectSource: Bool {
+        let eff = Catalog.effectiveSource(for: series.source)
+        if eff == .hongguo { return true }
+        if let pid = eff.pluginID {
+            return PluginStore.snapshot(pid)?.manifest.prefersDirect == true
+        }
+        return false
+    }
+
+    /// Long-video sources go through the loopback proxy so segments / MP4 ranges come from the byte
+    /// pre-buffer. AES-128 streams with an out-of-band key keep the resource-loader path.
+    func prebuffered(_ s: HGStream, budget: Int, index i: Int) -> Source? {
+        if let tok = LocalHLSProxy.token(of: s.url) {           // SupJav: already proxied
+            LocalHLSProxy.shared.enablePrefetch(tok, budget: budget)
+            if let old = prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+            prefetchTokens[i] = tok
+            return nil
+        }
+        let proxied: String?
+        let direct = prefersDirectSource
+        let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
+        switch s.kind {
+        case _ where series.source.isTVBox: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, lan: s.lan, direct: direct)
+        case .hls: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, inlineManifest: s.hlsManifest, direct: direct)
+        case .hlsAES: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, hlsKey: keyData, inlineManifest: s.hlsManifest, direct: direct)
+        case .mp4Clear: proxied = LocalHLSProxy.shared.mp4URL(s.url, headers: s.headers, budget: budget, direct: direct)
+        default: proxied = nil
+        }
+        guard let proxied, let u = URL(string: proxied), let tok = LocalHLSProxy.token(of: proxied) else { return nil }
+        if let old = prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+        prefetchTokens[i] = tok
+        return .direct(u)
+    }
+
+    /// 红果 CENC MP4 served decrypted by the loopback proxy while it downloads (nil: not streamable).
+    func cencStream(_ s: HGStream, index i: Int) async -> Source? {
+        guard let proxied = LocalHLSProxy.shared.cencMP4URL(s.url, headers: s.headers, key: s.key, budget: Self.cencBudget, direct: prefersDirectSource),
+              let u = URL(string: proxied), let tok = LocalHLSProxy.token(of: proxied) else { return nil }
+        do {
+            try await LocalHLSProxy.shared.prepareCENC(proxied)
+        } catch {
+            #if DEBUG
+            NSLog("%@", "[STV] cenc stream unavailable → full download: \(error.localizedDescription)")
+            #endif
+            LocalHLSProxy.shared.release(tok)
+            return nil
+        }
+        if let old = prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+        prefetchTokens[i] = tok
+        return .direct(u)
+    }
+
+    /// Read-ahead for a streamed 红果 episode (a 1080p episode is roughly 5–40 MB).
+    static let cencBudget = 64 * 1_048_576
+
+    func tdStream(_ ref: TDFileRef, source: TDFileStreamSource, budget: Int, index i: Int) -> Source? {
+        guard let proxied = LocalHLSProxy.shared.tdURL(ref, budget: budget, source: source),
+              let u = URL(string: proxied), let tok = LocalHLSProxy.token(of: proxied) else { return nil }
+        if let old = prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+        prefetchTokens[i] = tok
+        return .direct(u)
+    }
+
+    func choose(_ s: HGStream, for i: Int, automatic: Bool = false) {
+        guard chosen[i] != s else { return }
+        if !automatic { attempts[i] = nil }
+        if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
+        tasks.removeValue(forKey: i)?.cancel()
+        chosen[i] = s; prepared[i] = nil
+        if current == i { activate(i) }
+    }
+
+}

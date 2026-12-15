@@ -1,0 +1,116 @@
+/* 片源管理：左侧标题与健康卡（随页面吸顶），右侧分组列表。 */
+.sources-layout {
+  display: grid;
+  grid-template-columns: 30rem minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-xxl);
+}
+
+.sources-aside {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.sources-title {
+  font-size: var(--text-display);
+  font-weight: var(--weight-heavy);
+}
+
+.sources-intro {
+  font-size: var(--text-meta);
+  line-height: 1.6;
+  color: var(--color-text-secondary);
+}
+
+.sources-health {
+  display: grid;
+  gap: var(--space-sm);
+  margin-top: var(--space-sm);
+}
+
+.health-card {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: var(--space-md) var(--space-lg);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  border: 1px dashed var(--color-card-border);
+}
+
+.health-value {
+  font-family: var(--font-mono);
+  font-size: var(--text-hero);
+  font-weight: var(--weight-heavy);
+  color: var(--color-accent);
+}
+
+.health-label {
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.sources-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xl);
+  padding-bottom: var(--space-xxl);
+}
+
+.sources-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-sm);
+}
+
+.sources-group-title {
+  font-size: var(--text-title);
+  font-weight: var(--weight-heavy);
+}
+
+.sources-group-actions {
+  display: flex;
+  gap: var(--space-sm);
+}
+
+.source-row .list-row-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.source-badge {
+  padding: 0.1rem 0.65rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-soft);
+  font-size: var(--text-small);
+  font-weight: var(--weight-bold);
+  color: var(--color-accent);
+}
+
+.source-row.is-focused .source-badge {
+  background: var(--color-bg);
+}
+
+.sources-value {
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.list-row.is-focused .sources-value {
+  color: var(--color-elevated);
+}
+
+.sources-url {
+  padding: var(--space-md) var(--space-lg);
+  border-radius: var(--radius-cell);
+  background: var(--color-bg);
+  border: 1px solid var(--color-accent-line);
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+  word-break: break-all;
+}

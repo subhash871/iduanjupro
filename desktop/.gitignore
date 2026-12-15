@@ -1,0 +1,26 @@
+# Rust build artifacts
+rust/target/
+
+# Staged native libraries & release outputs
+macos/Frameworks/libidj_core.dylib
+windows/idj_core.dll
+linux/libidj_core.so
+dist/
+
+# Flutter / Dart / Xcode / CMake ephemeral artifacts
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+build/
+*.iml
+.idea/
+.metadata
+macos/Pods/
+macos/Flutter/ephemeral/
+macos/Runner.xcworkspace/xcuserdata/
+macos/Runner.xcodeproj/xcuserdata/
+macos/Runner.xcodeproj/project.xcworkspace/xcuserdata/
+windows/flutter/ephemeral/
+linux/flutter/ephemeral/

@@ -1,0 +1,193 @@
+{
+  "version": 1,
+  "about": "WebDAV 配置三方合并的跨端共用用例。iOS（STVTests）、Android（:core:test）、桌面（cargo test）读取同一份文件，保证三端合并语义一致。文档模型与规则见 shared/sync/README.md。",
+  "nowMs": 1800000000000,
+  "tombstoneTtlMs": 15552000000,
+  "tombstoneLimit": 500,
+  "cases": [
+    {
+      "name": "scalar-local-changed",
+      "description": "本机改了设置、云端没变：保留本机",
+      "local": { "groups": { "prefs": { "complete": true, "values": { "speed": 2, "danmaku": true } } } },
+      "base": { "groups": { "prefs": { "complete": true, "values": { "speed": 1, "danmaku": true } } } },
+      "remote": { "groups": { "prefs": { "complete": true, "values": { "speed": 1, "danmaku": true } } } },
+      "expected": { "groups": { "prefs": { "speed": 2, "danmaku": true } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "scalar-remote-changed",
+      "description": "云端改了设置、本机没变：采用云端",
+      "local": { "groups": { "prefs": { "complete": true, "values": { "speed": 1 } } } },
+      "base": { "groups": { "prefs": { "complete": true, "values": { "speed": 1 } } } },
+      "remote": { "groups": { "prefs": { "complete": true, "values": { "speed": 3 } } } },
+      "expected": { "groups": { "prefs": { "speed": 3 } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "scalar-both-changed",
+      "description": "两端都改了同一项：以发起同步的本机为准",
+      "local": { "groups": { "prefs": { "complete": true, "values": { "speed": 2 } } } },
+      "base": { "groups": { "prefs": { "complete": true, "values": { "speed": 1 } } } },
+      "remote": { "groups": { "prefs": { "complete": true, "values": { "speed": 3 } } } },
+      "expected": { "groups": { "prefs": { "speed": 2 } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "scalar-local-removed",
+      "description": "本机删掉了设置键（例如恢复默认排序）：保持删除，不被云端旧值写回",
+      "local": { "groups": { "prefs": { "complete": true, "values": { "danmaku": true } } } },
+      "base": { "groups": { "prefs": { "complete": true, "values": { "order": ["a", "b"], "danmaku": true } } } },
+      "remote": { "groups": { "prefs": { "complete": true, "values": { "order": ["a", "b"], "danmaku": true } } } },
+      "expected": { "groups": { "prefs": { "danmaku": true } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "scalar-remote-removed-complete-group",
+      "description": "云端删掉了设置键且该分组是完整快照：本机跟着删除",
+      "local": { "groups": { "prefs": { "complete": true, "values": { "order": ["a", "b"], "danmaku": true } } } },
+      "base": { "groups": { "prefs": { "complete": true, "values": { "order": ["a", "b"], "danmaku": true } } } },
+      "remote": { "groups": { "prefs": { "complete": true, "values": { "danmaku": true } } } },
+      "expected": { "groups": { "prefs": { "danmaku": true } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "scalar-remote-absent-incomplete-group",
+      "description": "云端缺少某个字段但该分组不是完整快照（例如桌面端不导出 Tab 开关）：保留本机",
+      "local": { "groups": { "home": { "complete": false, "values": { "showTVBoxTab": false, "homeOrder": ["a", "b"] } } } },
+      "base": { "groups": { "home": { "complete": false, "values": { "showTVBoxTab": false, "homeOrder": ["a", "b"] } } } },
+      "remote": { "groups": { "home": { "complete": false, "values": { "homeOrder": ["b", "a"] } } } },
+      "expected": { "groups": { "home": { "showTVBoxTab": false, "homeOrder": ["b", "a"] } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "scalar-remote-group-missing",
+      "description": "云端整个分组都没有（例如对端没带上本平台的原生设置）：保留本机",
+      "local": { "groups": { "prefs": { "complete": true, "values": { "speed": 1, "danmaku": false } } } },
+      "base": { "groups": { "prefs": { "complete": true, "values": { "speed": 1, "danmaku": true } } } },
+      "remote": {},
+      "expected": { "groups": { "prefs": { "speed": 1, "danmaku": false } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "scalar-no-base",
+      "description": "没有基线（首次同步或换了账号目录）：云端有的取云端，本机独有的保留",
+      "local": { "groups": { "prefs": { "complete": true, "values": { "speed": 2, "localOnly": "x" } } } },
+      "base": null,
+      "remote": { "groups": { "prefs": { "complete": true, "values": { "speed": 3, "remoteOnly": "y" } } } },
+      "expected": { "groups": { "prefs": { "speed": 3, "localOnly": "x", "remoteOnly": "y" } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "scalar-canonical-compare",
+      "description": "对象值按规范化 JSON 比较，键顺序不同不算本机修改",
+      "local": { "groups": { "home": { "complete": false, "values": { "homeAliases": { "b": "2", "a": "1" } } } } },
+      "base": { "groups": { "home": { "complete": false, "values": { "homeAliases": { "a": "1", "b": "2" } } } } },
+      "remote": { "groups": { "home": { "complete": false, "values": { "homeAliases": { "a": "1", "b": "3" } } } } },
+      "expected": { "groups": { "home": { "homeAliases": { "a": "1", "b": "3" } } }, "collections": {}, "tombstones": {} }
+    },
+    {
+      "name": "item-local-added",
+      "description": "本机新增条目：保留",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A", "enabled": true }, "b": { "name": "B", "enabled": true } } } },
+      "base": { "collections": { "cmsSites": { "a": { "name": "A", "enabled": true } } } },
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A", "enabled": true } } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A", "enabled": true }, "b": { "name": "B", "enabled": true } } }, "tombstones": {} }
+    },
+    {
+      "name": "item-remote-added",
+      "description": "云端新增条目：拉下来",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A" } } } },
+      "base": { "collections": { "cmsSites": { "a": { "name": "A" } } } },
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A" }, "c": { "name": "C" } } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A" }, "c": { "name": "C" } } }, "tombstones": {} }
+    },
+    {
+      "name": "item-local-deleted",
+      "description": "本机删除条目：不再被同步回来，并写入删除记录",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A" } } } },
+      "base": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B" } } } },
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B" } } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A" } } }, "tombstones": { "cmsSites": { "b": 1800000000000 } } }
+    },
+    {
+      "name": "item-local-deleted-remote-modified",
+      "description": "本机删除、云端改了同一条：以本机删除为准",
+      "local": { "collections": { "cmsSites": {} } },
+      "base": { "collections": { "cmsSites": { "b": { "name": "B" } } } },
+      "remote": { "collections": { "cmsSites": { "b": { "name": "B2" } } } },
+      "expected": { "groups": {}, "collections": {}, "tombstones": { "cmsSites": { "b": 1800000000000 } } }
+    },
+    {
+      "name": "item-remote-tombstone-local-unchanged",
+      "description": "云端有删除记录且本机没改过这条：本机删除，删除记录继续带上",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B" } } } },
+      "base": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B" } } } },
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A" } } }, "tombstones": { "cmsSites": { "b": 1799000000000 } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A" } } }, "tombstones": { "cmsSites": { "b": 1799000000000 } } }
+    },
+    {
+      "name": "item-remote-tombstone-local-modified",
+      "description": "云端有删除记录但本机改过这条：保留本机，撤销删除记录",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B", "enabled": false } } } },
+      "base": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B", "enabled": true } } } },
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A" } } }, "tombstones": { "cmsSites": { "b": 1799000000000 } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B", "enabled": false } } }, "tombstones": {} }
+    },
+    {
+      "name": "item-remote-absent-without-tombstone",
+      "description": "云端缺少条目但没有删除记录（旧版本或不支持该条目的对端）：不当作删除",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B" } } } },
+      "base": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B" } } } },
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A" } } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B" } } }, "tombstones": {} }
+    },
+    {
+      "name": "item-field-level-merge",
+      "description": "按字段合并：本机关掉了插件，云端升级了脚本，两处改动都保留",
+      "local": { "collections": { "pluginBundles": { "p1": { "enabled": false, "bundleText": "v1", "storageJson": "{}" } } } },
+      "base": { "collections": { "pluginBundles": { "p1": { "enabled": true, "bundleText": "v1", "storageJson": "{}" } } } },
+      "remote": { "collections": { "pluginBundles": { "p1": { "enabled": true, "bundleText": "v2", "storageJson": "{}" } } } },
+      "expected": { "groups": {}, "collections": { "pluginBundles": { "p1": { "enabled": false, "bundleText": "v2", "storageJson": "{}" } } }, "tombstones": {} }
+    },
+    {
+      "name": "item-remote-field-absent",
+      "description": "云端条目缺少某个字段：保留本机字段，不当作删除",
+      "local": { "collections": { "pluginBundles": { "p1": { "enabled": true, "bundleText": "v1", "settings": { "quality": "1080" } } } } },
+      "base": { "collections": { "pluginBundles": { "p1": { "enabled": true, "bundleText": "v1", "settings": { "quality": "1080" } } } } },
+      "remote": { "collections": { "pluginBundles": { "p1": { "enabled": true, "bundleText": "v1" } } } },
+      "expected": { "groups": {}, "collections": { "pluginBundles": { "p1": { "enabled": true, "bundleText": "v1", "settings": { "quality": "1080" } } } }, "tombstones": {} }
+    },
+    {
+      "name": "item-both-added-same-id",
+      "description": "两端各自新增了同一个 id：按字段合并，本机字段优先",
+      "local": { "collections": { "cmsSites": { "x": { "name": "L", "enabled": true } } } },
+      "base": { "collections": { "cmsSites": {} } },
+      "remote": { "collections": { "cmsSites": { "x": { "name": "R", "api": "http://r" } } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "x": { "name": "L", "enabled": true, "api": "http://r" } } }, "tombstones": {} }
+    },
+    {
+      "name": "item-no-base-remote-wins",
+      "description": "没有基线：同 id 取云端条目，本机独有的保留",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A-local" }, "l": { "name": "L" } } } },
+      "base": null,
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A-remote" } } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A-remote" }, "l": { "name": "L" } } }, "tombstones": {} }
+    },
+    {
+      "name": "item-no-base-tombstone-applies",
+      "description": "没有基线时云端的删除记录照样生效，避免刚升级的设备把别处删掉的条目带回来",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A" }, "b": { "name": "B" } } } },
+      "base": null,
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A" } } }, "tombstones": { "cmsSites": { "b": 1799000000000 } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A" } } }, "tombstones": { "cmsSites": { "b": 1799000000000 } } }
+    },
+    {
+      "name": "tombstone-prune-and-carry",
+      "description": "删除记录超过 180 天就清掉；基线里记下的删除记录即使云端丢了也继续带上",
+      "local": { "collections": { "cmsSites": { "a": { "name": "A" } } } },
+      "base": { "collections": { "cmsSites": { "a": { "name": "A" } } }, "tombstones": { "cmsSites": { "old": 1782720000000, "kept": 1799000000000 } } },
+      "remote": { "collections": { "cmsSites": { "a": { "name": "A" } } } },
+      "expected": { "groups": {}, "collections": { "cmsSites": { "a": { "name": "A" } } }, "tombstones": { "cmsSites": { "kept": 1799000000000 } } }
+    },
+    {
+      "name": "tombstone-keeps-newest",
+      "description": "同一条删除记录两端时间不同：取较新的时间",
+      "local": { "collections": { "cmsSites": {} } },
+      "base": { "collections": { "cmsSites": {} }, "tombstones": { "cmsSites": { "b": 1798000000000 } } },
+      "remote": { "collections": { "cmsSites": {} }, "tombstones": { "cmsSites": { "b": 1799000000000 } } },
+      "expected": { "groups": {}, "collections": {}, "tombstones": { "cmsSites": { "b": 1799000000000 } } }
+    }
+  ]
+}

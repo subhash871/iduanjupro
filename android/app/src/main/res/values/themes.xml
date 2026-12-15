@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Base.Theme.Idj" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">#111317</item>
+    </style>
+    <style name="Theme.Idj" parent="Base.Theme.Idj" />
+    <!-- 电视端基础样式：深色无标题栏，横屏全屏，隐藏系统栏 -->
+    <style name="Base.Theme.Idj.Tv" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A0A0C</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+    <!-- 电视端实际使用的主题：API 27 以下仅继承基础样式，values-v27 的同名样式会再补充刘海屏配置 -->
+    <style name="Theme.Idj.Tv" parent="Base.Theme.Idj.Tv" />
+</resources>

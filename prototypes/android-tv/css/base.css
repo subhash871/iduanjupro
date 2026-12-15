@@ -1,0 +1,221 @@
+/* 舞台、排版基线、侧栏与页面骨架。舞台固定 16:9，按窗口等比缩放。 */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: min(calc(100vw / 120), calc(100vh * 16 / 9 / 120));
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: var(--color-letterbox);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  text-align: inherit;
+}
+
+button:focus {
+  outline: none;
+}
+
+h1,
+h2,
+h3,
+p,
+ul {
+  margin: 0;
+  padding: 0;
+}
+
+ul {
+  list-style: none;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.stage {
+  position: relative;
+  width: 120rem;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--color-bg);
+  isolation: isolate;
+}
+
+.screens {
+  position: absolute;
+  inset: 0;
+}
+
+/* 每个页面铺满舞台；一级页面给侧栏让出左侧空间 */
+.screen {
+  position: absolute;
+  /* 可视区域直接内缩到 5% 安全区：底部内容不会被电视物理边缘贴死或腰斩 */
+  inset: var(--safe-y) var(--safe-x);
+  isolation: isolate;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.screen::-webkit-scrollbar {
+  display: none;
+}
+
+.screen.is-tab {
+  padding-left: var(--content-left);
+}
+
+/* 原版 AmbientGlow：圆心 (25%, -8%)、半径 1.3 倍宽，只铺顶部 */
+.ambient-glow {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 40rem;
+  pointer-events: none;
+  z-index: -1;
+  background: radial-gradient(130% 130% at 25% -8%, var(--glow-warm-start) 0%, var(--glow-warm-mid) 36%, transparent 72%);
+}
+
+/* ---------- 侧栏 ---------- */
+.rail {
+  position: absolute;
+  z-index: 5;
+  top: 50%;
+  left: var(--rail-left);
+  width: var(--rail-width);
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-lg);
+  padding: var(--space-lg) 0;
+  border-radius: var(--radius-pill);
+  background: var(--color-dock);
+  border: 1px dashed var(--color-hairline);
+  box-shadow: 0 0.75rem 2.25rem var(--color-shadow);
+}
+
+.rail[hidden] {
+  display: none;
+}
+
+.rail-brand-mark {
+  display: grid;
+  place-items: center;
+  width: 3.25rem;
+  height: 3.25rem;
+  border-radius: 50%;
+  background: var(--gradient-play);
+  color: var(--color-on-accent);
+  font-size: var(--text-title);
+  font-weight: var(--weight-heavy);
+  font-style: italic;
+}
+
+.rail-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.rail-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+  width: 6rem;
+  padding: var(--space-sm) 0;
+  border-radius: var(--radius-card);
+  color: var(--color-text-muted);
+  transition: transform var(--duration-fast) var(--ease), background-color var(--duration) var(--ease);
+}
+
+.rail-item .icon {
+  width: 2.25rem;
+  height: 2.25rem;
+}
+
+.rail-label {
+  font-size: var(--text-small);
+}
+
+/* 原版选中：白 11% 胶囊 + accent 粗体标签 */
+.rail-item.is-current {
+  background: var(--color-indicator);
+  color: var(--color-accent);
+  font-weight: var(--weight-bold);
+}
+
+.rail-item.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(var(--focus-scale));
+}
+
+/* ---------- 按键提示：放在侧栏下方的左侧留白里，只在一级页显示 ---------- */
+.key-hint {
+  position: absolute;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  left: var(--rail-left);
+  bottom: var(--safe-y);
+  width: var(--rail-width);
+  font-size: var(--text-small);
+  line-height: 1.5;
+  text-align: center;
+  color: var(--color-text-tertiary);
+  pointer-events: none;
+}
+
+.rail[hidden] ~ .key-hint {
+  display: none;
+}
+
+.icon {
+  display: inline-grid;
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
+}
+
+.icon svg {
+  width: 100%;
+  height: 100%;
+  fill: currentColor;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    /* 覆盖所有组件动效，尊重系统减少动态效果设置 */
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

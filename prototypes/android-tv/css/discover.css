@@ -1,0 +1,258 @@
+/* 找剧 Tab：顶部文字 Tab、片源 / 子榜 / 筛选维度的「行首标签 + Chip 行」、前三名大海报、排行列表、筛选卡片与结果网格。
+ * 原版 CategoryScreen：UnderlineTabs、ChipRow、PosterCell(rank)、RankRow、FilterPanel（dsCard 20dp + 虚线）。 */
+.discover-page {
+  --discover-label-width: 5rem;
+  --discover-podium-poster: 11rem;
+  --discover-thumb-width: 5.5rem;
+  --discover-rank-number-width: 3rem;
+}
+
+.discover-header {
+  display: flex;
+  align-items: flex-end;
+  margin-bottom: var(--space-lg);
+}
+
+/* ---------- 行首标签 + Chip 行 ---------- */
+.discover-switches {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.discover-chip-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+}
+
+.discover-line-label {
+  flex: none;
+  width: var(--discover-label-width);
+  font-size: var(--text-meta);
+  color: var(--color-text-tertiary);
+}
+
+/* 原版 ChipRow neutral：选中「全部」时用中性底，不抢已选条件的 accent */
+.discover-chip-line .chip.is-selected.is-neutral {
+  background: var(--color-indicator);
+  border-color: var(--color-glass-border);
+  color: var(--color-text);
+}
+
+.discover-chip-line .chip.is-neutral.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+}
+
+/* ---------- 标签与热度 ---------- */
+.discover-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.discover-new-tag {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: var(--weight-semibold);
+}
+
+.discover-heat {
+  font-size: var(--text-meta);
+  font-weight: var(--weight-semibold);
+  color: var(--color-accent-warm);
+}
+
+/* ---------- 前三名大海报 ---------- */
+.discover-podium {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-lg);
+  margin-top: var(--space-xl);
+}
+
+.discover-podium-card {
+  display: flex;
+  gap: var(--space-lg);
+  padding: var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  border: 1px dashed var(--color-card-border);
+  transition: transform var(--duration) var(--ease), box-shadow var(--duration) var(--ease);
+}
+
+.discover-podium-card .poster-art {
+  flex: none;
+  width: var(--discover-podium-poster);
+}
+
+.discover-podium-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  min-width: 0;
+  padding-top: var(--space-xs);
+}
+
+.discover-podium-title {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: var(--text-title);
+  font-weight: var(--weight-heavy);
+  line-height: 1.2;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.discover-podium-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: var(--text-small);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.discover-podium-card.is-focused {
+  background: var(--color-elevated);
+  border-color: transparent;
+  transform: scale(1.04);
+  box-shadow: var(--focus-glow);
+}
+
+.discover-podium-card.is-focused .discover-podium-title {
+  color: var(--color-accent);
+}
+
+/* ---------- 第 4 名起：排行列表（两列） ---------- */
+.discover-rank-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-xs) var(--space-xl);
+  margin-top: var(--space-xl);
+}
+
+.discover-rank-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  width: 100%;
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-card);
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.discover-rank-number {
+  flex: none;
+  width: var(--discover-rank-number-width);
+  font-size: var(--text-title);
+  font-weight: var(--weight-heavy);
+  font-style: italic;
+  text-align: center;
+  color: var(--color-text-tertiary);
+}
+
+.discover-rank-thumb {
+  flex: none;
+  width: var(--discover-thumb-width);
+}
+
+.discover-rank-thumb .poster-art {
+  border-radius: var(--radius-cell);
+}
+
+.discover-rank-thumb .poster-badge,
+.discover-rank-thumb .poster-art-studio {
+  display: none;
+}
+
+.discover-rank-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.discover-rank-title {
+  overflow: hidden;
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.discover-rank-meta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-md);
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.discover-rank-row.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+  transform: scale(1.02);
+}
+
+.discover-rank-row.is-focused .discover-rank-number,
+.discover-rank-row.is-focused .discover-rank-meta {
+  color: var(--color-elevated);
+}
+
+.discover-rank-row.is-focused .discover-heat {
+  color: color-mix(in srgb, var(--color-accent-warm) 55%, var(--color-bg));
+}
+
+.discover-rank-row.is-focused .tag {
+  background: color-mix(in srgb, var(--color-bg) 8%, transparent);
+  color: var(--color-elevated);
+}
+
+/* ---------- 筛选找片 ---------- */
+.discover-filter-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: var(--space-lg) var(--space-xl);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  border: 1px dashed var(--color-card-border);
+}
+
+.discover-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  margin-top: var(--space-xs);
+  padding-top: var(--space-md);
+  border-top: 1px dashed var(--color-hairline);
+}
+
+.discover-summary-text {
+  min-width: 0;
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.discover-summary-picks {
+  font-weight: var(--weight-semibold);
+  color: var(--color-accent);
+}
+
+.discover-reset {
+  height: var(--chip-height);
+  padding: 0 1.5rem;
+  font-size: var(--text-meta);
+}
+
+.discover-reset .icon {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+.discover-grid {
+  margin-top: var(--space-lg);
+}

@@ -1,0 +1,300 @@
+/* 搜索 Tab：左栏输入框 + 屏幕键盘（吸顶不随右栏滚动），右栏秒选片源条 + 落地页 / 结果网格。
+ * 原版 SearchScreen：玻璃胶囊输入框、OptionChip 片源条、ChipFlow、TOP 排行大卡、紧凑排行行。 */
+.search-layout {
+  display: grid;
+  grid-template-columns: 32rem minmax(0, 1fr);
+  gap: var(--space-xxl);
+  align-items: start;
+}
+
+/* 单行截断的文字统一处理 */
+.search-input-text,
+.search-input-placeholder,
+.search-top-title,
+.search-rank-title,
+.search-results-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 左栏：输入框 + 键盘 ---------- */
+.search-side {
+  position: sticky;
+  /* Chromium 的吸顶基准已扣除滚动容器的内边距，0 即停在安全区内 */
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+}
+
+.search-input {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  height: 4.5rem;
+  padding: 0 var(--space-lg);
+  border-radius: var(--radius-pill);
+  background: var(--color-glass);
+  border: 1px solid var(--color-glass-border);
+}
+
+.search-input > .icon,
+.search-input-placeholder {
+  color: var(--color-text-secondary);
+}
+
+/* 焦点在键盘上时输入框描边点亮，提示正在输入 */
+.search-side:has(.search-key.is-focused) .search-input {
+  border-color: var(--color-accent-line);
+}
+
+.search-input-text {
+  font-weight: var(--weight-bold);
+}
+
+.search-input-placeholder {
+  flex: 1;
+  min-width: 0;
+}
+
+.search-caret {
+  flex: none;
+  width: 0.2rem;
+  height: 2rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+}
+
+/* 6 列：A–Z、0–9 共 6 行，末行清空 / 退格各占 3 列 */
+.search-keyboard {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--space-xs);
+  padding: var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  border: 1px dashed var(--color-card-border);
+}
+
+.search-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  height: 4.5rem;
+  border-radius: var(--radius-cell);
+  background: var(--color-glass);
+  font-size: var(--text-tab);
+  font-weight: var(--weight-semibold);
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.search-key.is-action {
+  grid-column: span 3;
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}
+
+.search-key.is-focused,
+.search-rank-row.is-focused {
+  background: var(--color-text);
+  color: var(--color-bg);
+}
+
+.search-key.is-focused,
+.search-top-card.is-focused {
+  transform: scale(var(--focus-scale));
+  box-shadow: var(--focus-glow);
+}
+
+.search-hint {
+  font-size: var(--text-small);
+  line-height: 1.5;
+  color: var(--color-text-tertiary);
+}
+
+/* ---------- 右栏：片源条 + 落地页 / 结果 ---------- */
+.search-main,
+.search-landing {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xl);
+  min-width: 0;
+}
+
+.search-sources {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  min-height: 4.5rem;
+}
+
+.search-sources-label {
+  flex: none;
+  font-size: var(--text-meta);
+  color: var(--color-text-tertiary);
+}
+
+/* 原版 SearchChip 的 ·热 / ·荐：accentWarm；聚焦白底时压暗保证对比 */
+.search-mark {
+  color: var(--color-accent-warm);
+}
+
+.chip.is-focused .search-mark {
+  color: color-mix(in srgb, var(--color-accent-warm) 55%, var(--color-bg));
+}
+
+/* ---------- 搜索实时排行：TOP1/2/3 大卡（奖牌色渐变） ---------- */
+.search-top-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-lg);
+  padding-top: var(--space-xs);
+}
+
+.search-top-card {
+  position: relative;
+  display: block;
+  border-radius: var(--radius-poster);
+  transition: transform var(--duration) var(--ease), box-shadow var(--duration) var(--ease);
+}
+
+.search-top-card.is-gold {
+  --medal: var(--color-gold);
+}
+
+.search-top-card.is-silver {
+  --medal: var(--color-silver);
+}
+
+.search-top-card.is-bronze {
+  --medal: var(--color-bronze);
+}
+
+.search-top-card .poster-art {
+  aspect-ratio: 4 / 5;
+}
+
+.search-top-card .poster-badge,
+.search-rank-thumb .poster-badge,
+.search-rank-thumb .poster-art-studio {
+  display: none;
+}
+
+.search-top-info {
+  position: absolute;
+  z-index: 1;
+  inset: auto 0 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 4.5rem var(--space-md) var(--space-md);
+  border-radius: 0 0 var(--radius-poster) var(--radius-poster);
+  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--medal) 94%, transparent) 40%, var(--medal) 100%);
+  color: var(--color-bg);
+  text-align: center;
+}
+
+.search-top-label {
+  font-size: var(--text-hero);
+  font-weight: var(--weight-heavy);
+  font-style: italic;
+  line-height: 1.05;
+}
+
+.search-top-title {
+  max-width: 100%;
+  font-weight: var(--weight-bold);
+}
+
+.search-top-meta {
+  font-size: var(--text-small);
+}
+
+/* ---------- 第 4 名起：紧凑排行行（两列） ---------- */
+.search-rank-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-xs) var(--space-lg);
+}
+
+.search-rank-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  width: 100%;
+  padding: var(--space-xs);
+  border-radius: var(--radius-cell);
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.search-rank-thumb {
+  position: relative;
+  flex: none;
+  width: 4.75rem;
+}
+
+.search-rank-thumb .poster-art {
+  border-radius: var(--radius-tag);
+}
+
+.search-rank-number {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  right: 0;
+  min-width: 1.9rem;
+  padding: 0 0.35rem;
+  border-radius: 0 var(--radius-tag) 0 var(--radius-tag);
+  background: var(--color-danger);
+  color: var(--color-on-accent);
+  font-size: var(--text-small);
+  font-weight: var(--weight-heavy);
+  text-align: center;
+}
+
+.search-rank-text,
+.search-results-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.search-rank-meta {
+  display: flex;
+  gap: var(--space-sm);
+  font-size: var(--text-small);
+  color: var(--color-text-secondary);
+}
+
+.search-rank-heat {
+  font-weight: var(--weight-semibold);
+  color: var(--color-danger);
+}
+
+.search-rank-row.is-focused {
+  transform: scale(1.02);
+}
+
+.search-rank-row.is-focused .search-rank-meta {
+  color: var(--color-elevated);
+}
+
+.search-rank-row.is-focused .search-rank-heat {
+  color: color-mix(in srgb, var(--color-danger) 70%, var(--color-bg));
+}
+
+/* ---------- 结果 ---------- */
+.search-results-title {
+  font-size: var(--text-title);
+  font-weight: var(--weight-bold);
+  color: var(--color-accent);
+}
+
+.search-results-source {
+  font-size: var(--text-meta);
+  color: var(--color-text-secondary);
+}

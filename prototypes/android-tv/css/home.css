@@ -1,0 +1,67 @@
+/* 首页：顶栏片源 Tab + 频道按钮、子榜 Chip、货架标题装饰、继续观看、空状态。
+ * Hero 轮播与氛围光见 home-hero.css。原版 HomeScreen.kt / DesignKit.kt SectionHeader2。 */
+
+/* ---------- 顶栏 ---------- */
+.home-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xl);
+  min-height: 4.5rem;
+}
+
+.home-channels {
+  height: var(--chip-height);
+  padding: 0 1.6rem;
+  font-size: var(--text-meta);
+}
+
+.home-channels .icon {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+
+.home-boards {
+  margin-top: var(--space-md);
+}
+
+/* ---------- 货架标题：原版 SectionHeader2 的 ✦ 与手绘短下划线 ---------- */
+.home-screen .section-title {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.home-screen .section-title::before {
+  content: '✦';
+  font-size: var(--text-meta);
+  color: var(--color-accent);
+}
+
+.home-screen .section-title::after {
+  content: '';
+  position: absolute;
+  left: 2.1rem;
+  bottom: -0.55rem;
+  width: 3rem;
+  height: 0.55rem;
+  background: var(--color-accent-line);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 4'%3E%3Cpath d='M1 2.8C8 .6 16 .4 23 2' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.home-continue {
+  margin-top: var(--space-xl);
+}
+
+/* ---------- 空状态 ---------- */
+.home-empty {
+  display: grid;
+  place-items: center;
+  min-height: 100%;
+}
+
+.home-empty .empty-message {
+  max-width: 56rem;
+  line-height: 1.6;
+}

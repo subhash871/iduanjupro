@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "about": "同步 v2 跨端共用传输规划用例。测试适配器把哈希 token 映射为 token 的 SHA-256，把 bytes 固定为 token 的 UTF-8 长度；expectedUpload/expectedDownload 是段名，不包含 manifest。",
+  "segmentNames": ["prefs", "portable", "plugins", "tvbox", "novels", "legado"],
+  "canonicalCases": [
+    {
+      "name": "numbers-and-control-escapes",
+      "value": { "small": 1e-7, "large": 1e20, "integral": 1e15, "negativeZero": -0.0, "controls": "\b\f\n" },
+      "expected": "{\"controls\":\"\\b\\f\\n\",\"integral\":1000000000000000,\"large\":100000000000000000000,\"negativeZero\":0,\"small\":0.0000001}"
+    }
+  ],
+  "cases": [
+    {
+      "name": "only-changed-segment-uploads",
+      "remote": { "prefs": "same-prefs", "portable": "old-portable", "plugins": "same-plugins", "tvbox": "same-tvbox", "novels": "same-novels", "legado": "same-legado" },
+      "local": { "prefs": "same-prefs", "portable": "new-portable", "plugins": "same-plugins", "tvbox": "same-tvbox", "novels": "same-novels", "legado": "same-legado" },
+      "cached": ["same-prefs", "old-portable", "same-plugins", "same-tvbox", "same-novels", "same-legado"],
+      "expectedUpload": ["portable"],
+      "expectedDownload": [],
+      "expectedManifestPut": true
+    },
+    {
+      "name": "only-cache-missing-segment-downloads",
+      "remote": { "prefs": "remote-prefs", "portable": "remote-portable", "plugins": "remote-plugins", "tvbox": "remote-tvbox", "novels": "remote-novels", "legado": "remote-legado" },
+      "cached": ["remote-prefs", "remote-portable", "remote-plugins", "remote-tvbox", "remote-novels"],
+      "expectedUpload": [],
+      "expectedDownload": ["legado"],
+      "expectedManifestPut": false
+    },
+    {
+      "name": "unchanged-skips-all-put",
+      "remote": { "prefs": "same-prefs", "portable": "same-portable", "plugins": "same-plugins", "tvbox": "same-tvbox", "novels": "same-novels", "legado": "same-legado" },
+      "local": { "prefs": "same-prefs", "portable": "same-portable", "plugins": "same-plugins", "tvbox": "same-tvbox", "novels": "same-novels", "legado": "same-legado" },
+      "cached": ["same-prefs", "same-portable", "same-plugins", "same-tvbox", "same-novels", "same-legado"],
+      "expectedUpload": [],
+      "expectedDownload": [],
+      "expectedManifestPut": false
+    },
+    {
+      "name": "manifest-missing-reads-v1",
+      "manifestStatus": 404,
+      "v1Status": 200,
+      "expectedRead": "v1",
+      "expectedUpload": ["prefs", "portable", "plugins", "tvbox", "novels", "legado"],
+      "expectedManifestPut": true
+    },
+    {
+      "name": "two-generations-delete-only-orphans",
+      "previous": { "prefs": "old-prefs", "portable": "old-portable", "plugins": "obsolete-plugins", "tvbox": "old-tvbox", "novels": "same-novels", "legado": "old-legado" },
+      "remote": { "prefs": "current-prefs", "portable": "old-portable", "plugins": "current-plugins", "tvbox": "current-tvbox", "novels": "same-novels", "legado": "current-legado" },
+      "local": { "prefs": "new-prefs", "portable": "new-portable", "plugins": "current-plugins", "tvbox": "current-tvbox", "novels": "same-novels", "legado": "current-legado" },
+      "expectedDeletedTokens": ["old-prefs", "obsolete-plugins", "old-tvbox", "old-legado"],
+      "expectedRetainedTokens": ["current-prefs", "old-portable", "current-plugins", "current-tvbox", "same-novels", "current-legado", "new-prefs", "new-portable"]
+    },
+    {
+      "name": "default-excludes-large-local-content",
+      "tvboxPaths": ["tvbox_store_v2.json", "repos/main.json", "local/spider.jar", "local/SPIDER.JAR", "local/config.json"],
+      "novelPaths": ["novel-local.txt", "android-books/a/book.json", "ios/book.epub"],
+      "expectedTvboxPaths": ["tvbox_store_v2.json", "repos/main.json", "local/config.json"],
+      "expectedNovelPaths": ["android-books/a/book.json", "ios/book.epub"]
+    }
+  ]
+}

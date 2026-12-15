@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "configVersion": 4,
+  "notes": "7.4.7.32 profile, medusa field21=369, zero flags, video_model/v1 single (reading.snssdk.com) + preload/v1 deviceLevel=4, video_tab GET fallback with HL/LF",
+  "preferFallbackIdentity": true,
+  "medusa": { "field21": 369 },
+  "appQuery": [
+    "aid=8662",
+    "app_name=novelread",
+    "version_code=74732",
+    "version_name=7.4.7.32",
+    "update_version_code=74732",
+    "manifest_version_code=74732",
+    "os=android",
+    "ssmix=a",
+    "channel=update_64",
+    "device_platform=android",
+    "device_type=25053RT47C",
+    "device_brand=Redmi",
+    "os_version=16",
+    "os_api=36",
+    "ac=wifi",
+    "language=zh",
+    "host_abi=arm64-v8a"
+  ],
+  "preload": {
+    "hosts": ["reading.snssdk.com", "api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com"],
+    "path": "/novel/player/multi_video_model/preload/v1",
+    "drScene": "preload",
+    "deviceLevel": 4
+  },
+  "tab": {
+    "hosts": ["api5-normal-sinfonlineb.fqnovel.com", "api5-normal-hl.fqnovel.com", "api5-normal-lf.fqnovel.com"],
+    "path": "/reading/bookapi/video_tab/multi_video_model/v1/",
+    "deviceLevel": 1
+  },
+  "fallbackIdentity": {
+    "did": "1624456208323876",
+    "iid": "1624456208327972",
+    "cdid": "91d56f7e-c027-4ce9-9a3c-229d59a13c3b",
+    "openudid": "56a962410c494bba"
+  }
+}
