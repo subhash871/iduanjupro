@@ -126,7 +126,15 @@ final class LibraryStore: ObservableObject {
         persistSoon()
     }
 
-    /// The player closed or the app went to the background: make the latest samples visible and durable.
+    /// The player closed: publish the latest progress to UI immediately and persist asynchronously without
+    /// blocking the main thread on the background `.utility` JSON writer queue.
+    func publishAndSaveAsync() {
+        guard !live.isEmpty || persistTask != nil else { return }
+        publish()
+        saveProgress()
+    }
+
+    /// The app went to the background or is taking a backup: make the latest samples visible and durable synchronously.
     func flush() {
         if !live.isEmpty || persistTask != nil {
             publish()

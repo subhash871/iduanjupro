@@ -319,6 +319,27 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Active coordinators currently owning the shared `AVAudioSession` so an exiting player's `onDisappear`
     /// teardown cannot deactivate the session out from under a newly mounted player.
     static var activeAudioOwners: Set<ObjectIdentifier> = []
+    /// Serializes `AVAudioSession` activation/deactivation off MainActor so exiting the player never stalls on `mediaserverd` IPC.
+    private static let audioSessionQueue = DispatchQueue(label: "stv.player.audioSession", qos: .userInitiated)
+    private static let audioSessionLock = NSLock()
+    private nonisolated(unsafe) static var _audioSessionGen: UInt64 = 0
+    private nonisolated(unsafe) static var _audioSessionWantActive = false
+
+    private nonisolated static func updateAudioSessionIntent(active: Bool) -> UInt64 {
+        audioSessionLock.lock()
+        _audioSessionWantActive = active
+        _audioSessionGen &+= 1
+        let gen = _audioSessionGen
+        audioSessionLock.unlock()
+        return gen
+    }
+
+    private nonisolated static func audioSessionSnapshot() -> (gen: UInt64, wantActive: Bool) {
+        audioSessionLock.lock()
+        let snap = (_audioSessionGen, _audioSessionWantActive)
+        audioSessionLock.unlock()
+        return snap
+    }
     var continuePiP = false
     let suppliedEngine: PlayerEngine?
     let sourceResolver: ((Int) async throws -> Source)?
@@ -446,13 +467,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         })
         AppAudioArbiter.shared.claim(.video)
         guard !audioSessionActive else { return }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, options: [])
-            try session.setActive(true)
-            audioSessionActive = true
-        } catch {
-            // Best-effort; playback still works without background continuity.
+        audioSessionActive = true
+        let gen = Self.updateAudioSessionIntent(active: true)
+        Self.audioSessionQueue.async {
+            let snap = Self.audioSessionSnapshot()
+            guard snap.gen == gen, snap.wantActive else { return }
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                try session.setActive(true)
+            } catch {
+                // Best-effort; playback still works without background continuity.
+            }
         }
     }
 
@@ -523,16 +549,23 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         thumbnails.attach(nil)
         if telemetry.prebuffer != nil { telemetry.prebuffer = nil }
         externalSubtitles.clear()
-        LibraryStore.shared.flush()
+        LibraryStore.shared.publishAndSaveAsync()
         let removedOwner = Self.activeAudioOwners.remove(ObjectIdentifier(self)) != nil
         if removedOwner && Self.activeAudioOwners.isEmpty {
             AppAudioArbiter.shared.release(.video)
         }
         if audioSessionActive {
-            if Self.activeAudioOwners.isEmpty && AppAudioArbiter.shared.activeOwner == .none {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            }
             audioSessionActive = false
+            if Self.activeAudioOwners.isEmpty && AppAudioArbiter.shared.activeOwner == .none {
+                let gen = Self.updateAudioSessionIntent(active: false)
+                Self.audioSessionQueue.async {
+                    let snap = Self.audioSessionSnapshot()
+                    guard snap.gen == gen,
+                          !snap.wantActive,
+                          AppAudioArbiter.currentOwnerSnapshot == .none else { return }
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            }
         }
     }
 

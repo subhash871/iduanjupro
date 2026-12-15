@@ -77,6 +77,8 @@ final class LocalHLSProxy: @unchecked Sendable {
     // Owned only on queue until a complete request is handed to handle().
     private var pendingHeaders: [ObjectIdentifier: NWConnection] = [:]
     private let probeQueue = DispatchQueue(label: "stv.hlsproxy.probe")
+    /// Serialises route cancellation + disk deletion off the main thread while keeping stop-before-delete order.
+    private let disposeQueue = DispatchQueue(label: "stv.hlsproxy.dispose", qos: .utility)
     /// Serialises listener start / restart / health-check so concurrent callers never race and drop a bound port.
     private let startGate = NSLock()
     private let lock = NSLock()
@@ -426,20 +428,29 @@ final class LocalHLSProxy: @unchecked Sendable {
         return (n + r.chunk - 1) / r.chunk
     }
 
-    /// Leaving the player: stop downloads and drop this stream's cache.
+    /// Leaving the player: detach route immediately and stop downloads / delete cache off the main thread.
     func release(_ token: String) {
         lock.lock(); let r = routes.removeValue(forKey: token); lock.unlock()
-        if let r { dispose(r, token: token) }
+        if let r { disposeAsync(r, token: token) }
     }
 
-    private func dispose(_ r: Route, token: String) {
+    private func disposeAsync(_ r: Route, token: String) {
         r.playlists.values.forEach { $0.cancel() }
         r.headTasks.values.forEach { $0.cancel() }
         r.inFlightResources.values.forEach { $0.cancel() }
-        r.prefetcher?.stop()
-        r.guardedNet?.cancel()
-        if r.prefetcher != nil || !r.headKeys.isEmpty { PrefetchStore.shared.remove(token) }
         if let td = r.td { Task { await td.cancel() } }
+        let prefetcher = r.prefetcher
+        let guardedNet = r.guardedNet
+        let shouldDeleteStore = prefetcher != nil || !r.headKeys.isEmpty
+        disposeQueue.async {
+            prefetcher?.stop()
+            guardedNet?.cancel()
+            if shouldDeleteStore { PrefetchStore.shared.remove(token) }
+        }
+    }
+
+    private func dispose(_ r: Route, token: String) {
+        disposeAsync(r, token: token)
     }
 
     private func start() -> UInt16? {

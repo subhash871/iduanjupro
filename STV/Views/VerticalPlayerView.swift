@@ -76,6 +76,7 @@ struct PlayerScreen: View {
     @State private var feed = FeedOffset()
     /// Running double-tap seek (+10/+20/… s) and which side it is on; drives the side bubble.
     @State private var seekRun: (total: Int, at: Date)?
+    @State private var isExiting = false
     @Environment(\.verticalSizeClass) private var vClass
     @Environment(\.layoutMetrics) private var layoutMetrics
     @Environment(\.scenePhase) private var scenePhase
@@ -400,6 +401,7 @@ struct PlayerScreen: View {
             UIApplication.shared.isIdleTimerDisabled = awake
         }
         .compatOnChange(of: landscape || !controlsVisible || panel == .danmaku) { hideBar in
+            guard !isExiting else { return }
             StatusBarGate.shared.update(
                 owner: statusBarOwner,
                 hidden: hideBar,
@@ -794,12 +796,14 @@ struct PlayerScreen: View {
     }
 
     private func exitPlayer() {
+        guard !isExiting else { return }
+        isExiting = true
         UIApplication.shared.isIdleTimerDisabled = false
         StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
         co.teardown()
         adjuster.restoreBrightness()
-        OrientationGate.lockPortrait()
         dismiss()
+        OrientationGate.lockPortrait()
     }
 
     private func portraitControls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {

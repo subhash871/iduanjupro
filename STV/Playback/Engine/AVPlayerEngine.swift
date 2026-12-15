@@ -276,7 +276,8 @@ import UIKit
         cancelReadyWait()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
-        player.currentItem?.cancelPendingSeeks()
+        guard let item = player.currentItem else { return }
+        item.cancelPendingSeeks()
         player.pause()
         player.replaceCurrentItem(with: nil)
     }

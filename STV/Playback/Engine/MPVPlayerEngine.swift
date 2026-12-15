@@ -200,33 +200,42 @@ final class MPVMetalView: UIView {
     }
 
     deinit {
-        state.write { $0.shuttingDown = true }
+        state.write {
+            $0.shuttingDown = true
+            $0.srRevision &+= 1
+        }
         splitTask?.cancel()
-        state.write { $0.srRevision &+= 1 }
         refitTask?.cancel()
         lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
-        if DispatchQueue.getSpecific(key: Self.videoQueueKey) == nil {
-            videoQueue.sync {}
-        }
         if let handle = mpv {
             mpv = nil
             // Keep MPVMetalView / CAMetalLayer (`wid` unretained pointer) alive until `mpv_terminate_destroy`
             // finishes tearing down MoltenVK's VkSurfaceKHR, then release UIView on the main thread.
+            // Never synchronously drain `videoQueue` on MainActor: MoltenVK teardown can wait on Main Thread.
             let keepSurfaceAlive = hostView
+            let vq = videoQueue
+            let eq = eventQueue
             mpv_wakeup(handle)
-            eventQueue.async {
-                mpv_terminate_destroy(handle)
-                DispatchQueue.main.async { _ = keepSurfaceAlive }
+            vq.async {
+                mpv_wakeup(handle)
+                eq.async {
+                    mpv_terminate_destroy(handle)
+                    DispatchQueue.main.async { _ = keepSurfaceAlive }
+                }
             }
         }
     }
 
     func shutdown() {
         guard !shuttingDown else { return }
-        state.write { $0.shuttingDown = true }
+        state.write {
+            $0.shuttingDown = true
+            $0.srRevision &+= 1
+        }
         resetSuperResolution()
         generation += 1
         hostView.onResize = nil
+        hostView.isHidden = true
         refitTask?.cancel()
         refitTask = nil
         suspendedForBackground = false
@@ -241,16 +250,22 @@ final class MPVMetalView: UIView {
         guard let handle = mpv else { return }
         mpv = nil
         let keepSurfaceAlive = hostView
-        videoQueue.sync {}
-        var pauseFlag: Int32 = 1
-        _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
-        _ = mpv_set_property_string(handle, "vid", "no")
-        _ = mpv_set_property_string(handle, "vo", "null")
-        Self.runCommand(handle, ["stop"])
+        let vq = videoQueue
+        let eq = eventQueue
+        // Never block MainActor on `videoQueue` or synchronous libmpv VO teardown (`vid=no`/`vo=null`):
+        // MoltenVK swapchain teardown may synchronously hop to the main thread, causing an ABBA freeze on Exit.
         mpv_wakeup(handle)
-        eventQueue.async {
-            mpv_terminate_destroy(handle)
-            DispatchQueue.main.async { _ = keepSurfaceAlive }
+        vq.async {
+            var pauseFlag: Int32 = 1
+            _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
+            _ = mpv_set_property_string(handle, "vid", "no")
+            _ = mpv_set_property_string(handle, "vo", "null")
+            Self.runCommand(handle, ["stop"])
+            mpv_wakeup(handle)
+            eq.async {
+                mpv_terminate_destroy(handle)
+                DispatchQueue.main.async { _ = keepSurfaceAlive }
+            }
         }
     }
 
