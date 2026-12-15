@@ -316,6 +316,8 @@ private struct PluginAccountsSection: View {
 private struct ProfileLibrary: View {
     var compactGrid = false
     @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var gate = SourceGate.shared
+    @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
     @Environment(\.layoutMetrics) private var layout
     var body: some View {
         let watching = Array(library.continueWatching.prefix(10)), favorites = library.favorites
@@ -343,7 +345,17 @@ private struct ProfileLibrary: View {
                 .padding(.horizontal, 16)
             }
         }
+        let visibleUnread = realtimeSubs.visibleTotalUnreadCount
+        let visibleTrackedCount = realtimeSubs.visibleTrackedDramas.count
         DSSection(separatorInset: 58) {
+            DSLinkRow(
+                "实时追更与订阅",
+                route: Route.subscriptionCenter,
+                icon: "bell.badge",
+                value: visibleUnread > 0
+                    ? "+\(visibleUnread) 新集"
+                    : (visibleTrackedCount == 0 ? "自动追更" : "\(visibleTrackedCount) 部追更")
+            )
             DSLinkRow("观看历史", route: Route.history, icon: "clock.arrow.circlepath", value: watching.isEmpty ? nil : "\(library.continueWatching.count)")
             DSLinkRow("剧星榜", route: Route.actorRank, icon: "star.circle")
             DSLinkRow("我的收藏", route: Route.favorites, icon: "heart", value: "\(favorites.count)")

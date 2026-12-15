@@ -184,8 +184,11 @@ struct SearchView: View {
     @State private var scopeMode: SearchScopeMode
     @State private var showSourcePicker = false
     @AppStorage("stv.search.groupSameTitle") private var groupSameTitle = true
-    @State private var pickedGroup: SearchResultGroup? = nil
-    @StateObject private var pager = Pager()
+    @State private var pickedGroup: RankedSearchGroup? = nil
+    @State private var selectedSourceFilter: DramaSource? = nil
+    @State private var lastRunKey = ""
+    @StateObject private var session = StreamingSearchSession()
+    @State private var localSuggestions: [HGSeries] = []
     @State private var suggestions: [HGSeries] = []
     @State private var suggestionTask: Task<Void, Never>?
     @State private var hot: [HGSeries] = []
@@ -261,6 +264,10 @@ struct SearchView: View {
         pushed || searchFocused || !query.isEmpty || !submitted.isEmpty
     }
 
+    private var hasSuggestions: Bool {
+        !localSuggestions.isEmpty || !suggestions.isEmpty
+    }
+
     var body: some View {
         ScrollView {
             if gate.searchSources.isEmpty {
@@ -271,7 +278,7 @@ struct SearchView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.top, 72)
             } else if submitted.isEmpty {
-                if !suggestions.isEmpty {
+                if hasSuggestions {
                     suggestionList
                         .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
                 } else {
@@ -284,7 +291,7 @@ struct SearchView: View {
             }
         }
         .animation(DS.motion(DS.select, reduce: reduceMotion), value: submitted)
-        .animation(DS.motion(DS.select, reduce: reduceMotion), value: suggestions.isEmpty)
+        .animation(DS.motion(DS.select, reduce: reduceMotion), value: hasSuggestions)
         .scrollDismissesKeyboard(.immediately)
         .liquidTopBar(collapsible: !searchFocused && !submitted.isEmpty) {
             let sources = gate.searchSources
@@ -314,7 +321,14 @@ struct SearchView: View {
                             .accessibilityIdentifier("search.input")
                         if !query.isEmpty {
                             Button {
+                                suggestionTask?.cancel()
+                                session.cancel()
                                 query = ""
+                                submitted = ""
+                                suggestions = []
+                                localSuggestions = []
+                                selectedSourceFilter = nil
+                                lastRunKey = ""
                                 searchFocused = true
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -335,6 +349,8 @@ struct SearchView: View {
 
                     if searchActive {
                         Button("取消") {
+                            suggestionTask?.cancel()
+                            session.cancel()
                             if pushed && query.isEmpty && submitted.isEmpty {
                                 searchFocused = false
                                 dismiss()
@@ -343,6 +359,9 @@ struct SearchView: View {
                                     query = ""
                                     submitted = ""
                                     suggestions = []
+                                    localSuggestions = []
+                                    selectedSourceFilter = nil
+                                    lastRunKey = ""
                                     searchFocused = false
                                 }
                                 if pushed { dismiss() }
@@ -407,11 +426,20 @@ struct SearchView: View {
         .sheet(item: $pickedGroup) { group in
             SearchGroupSourcesSheet(
                 group: group,
+                sourceStatuses: session.sourceStatuses,
+                highlightedSource: selectedSourceFilter,
                 displayName: displayName(for:),
                 onSelect: { selected in
                     pickedGroup = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                         Router.push(.series(selected))
+                    }
+                },
+                onQuickPlay: { selected in
+                    pickedGroup = nil
+                    let startIdx = LibraryStore.shared.progress(for: selected)?.episodeIndex
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        Router.push(.play(selected, startIdx))
                     }
                 }
             )
@@ -424,17 +452,34 @@ struct SearchView: View {
             else if pushed && !startEditingHistory { searchFocused = true }
             if hot.isEmpty { await loadHot() }
         }
+        .onAppear {
+            if !submitted.isEmpty && lastRunKey.isEmpty && !gate.searchSources.isEmpty {
+                run()
+            }
+        }
         .onDisappear {
             suggestionTask?.cancel()
+            let wasInterrupted = session.isSearching || session.sourceStatuses.contains { status in
+                if case .pending = status.state { return true }
+                return false
+            }
+            if wasInterrupted { lastRunKey = "" }
+            session.cancel()
         }
         .compatOnChange(of: query) { value in
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !submitted.isEmpty && trimmed != submitted { submitted = "" }
+            if !submitted.isEmpty && trimmed != submitted {
+                submitted = ""
+                selectedSourceFilter = nil
+                lastRunKey = ""
+                session.cancel()
+            }
             updateSuggestions(value)
         }
         .compatOnChange(of: scopeMode) { _ in
             suggestionTask?.cancel()
             suggestions = []
+            selectedSourceFilter = nil
             retriggerSearchIfNeeded()
         }
         .compatOnChange(of: source) {
@@ -445,7 +490,26 @@ struct SearchView: View {
             }
         }
         .compatOnChange(of: gate.searchSources) {
-            if let first = gate.searchSources.first, !gate.searchSources.contains(source) { source = first }
+            let eligible = gate.searchSources
+            if let first = eligible.first, !eligible.contains(source) { source = first }
+            if case .single(let cur) = scopeMode, !eligible.contains(cur) {
+                scopeMode = eligible.count > 1 ? .all : (eligible.first.map(SearchScopeMode.single) ?? .all)
+            }
+            if let filter = selectedSourceFilter, !eligible.contains(filter) {
+                selectedSourceFilter = nil
+            }
+            if eligible.isEmpty {
+                suggestionTask?.cancel()
+                suggestions = []
+                localSuggestions = []
+                lastRunKey = ""
+                session.clear()
+            } else if !submitted.isEmpty {
+                lastRunKey = ""
+                run()
+            } else {
+                updateSuggestions(query)
+            }
         }
         .compatOnChange(of: pluginStore.revision) {
             if let first = gate.searchSources.first, !gate.searchSources.contains(source) { source = first }
@@ -497,89 +561,703 @@ struct SearchView: View {
 
     // MARK: results
 
-    private var isMultiSourceScope: Bool {
-        if case .single = scopeMode { return false }
-        return true
+    private var displayedGroups: [RankedSearchGroup] {
+        guard let src = selectedSourceFilter else { return session.groups }
+        return session.groups.filter { g in g.items.contains { $0.source == src } }
+    }
+
+    private var displayedFlatItems: [HGSeries] {
+        guard let src = selectedSourceFilter else { return session.flatItems }
+        return session.flatItems.filter { $0.source == src }
     }
 
     @ViewBuilder private var results: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let e = pager.error, pager.items.isEmpty { ErrorStateView(error: e) { run() } }
-            else if !pager.isLoading && pager.items.isEmpty {
-                DSEmptyState("无搜索结果", systemImage: "magnifyingglass", message: "没有找到与“\(submitted)”相关的内容")
-            } else if isMultiSourceScope && !pager.items.isEmpty {
-                let groups = SearchResultGrouper.group(pager.items, pinnedSourceRawValues: Set(gate.pinnedSearchSources))
-                HStack(spacing: 8) {
-                    Text(groupSameTitle
-                         ? "已聚合 \(groups.count) 部（共 \(pager.items.count) 条）"
-                         : "平铺显示 · 共 \(pager.items.count) 条")
+        let groups = displayedGroups
+        let flats = displayedFlatItems
+        let hasAnyRemote = !groups.isEmpty || !flats.isEmpty
+
+        VStack(alignment: .leading, spacing: 10) {
+            streamingHeaderBar
+
+            if !session.sourceStatuses.isEmpty {
+                liveSourceStatusStrip
+            }
+
+            if hasAnyRemote || session.isSearching || session.typeFilter != .all || selectedSourceFilter != nil {
+                filterAndSortBar
+            }
+
+            if !session.localHits.isEmpty && selectedSourceFilter == nil {
+                localHitsShelf
+            }
+
+            if let e = session.error, session.groups.isEmpty, session.flatItems.isEmpty, session.localHits.isEmpty, !session.isSearching {
+                ErrorStateView(error: e) { run(forceRefresh: true) }
+            } else if session.isSearching && !hasAnyRemote {
+                streamingSkeletonGrid
+            } else if !session.isSearching && !hasAnyRemote {
+                if selectedSourceFilter != nil || session.typeFilter != .all {
+                    VStack(spacing: 12) {
+                        DSEmptyState(
+                            "当前筛选无结果",
+                            systemImage: "line.3.horizontal.decrease.circle",
+                            message: "可切换类型筛选或清除片源过滤查看全部命中"
+                        )
+                        Button {
+                            DS.tick()
+                            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
+                                selectedSourceFilter = nil
+                                session.typeFilter = .all
+                                session.applyFiltersAndSort()
+                            }
+                        } label: {
+                            PillButtonLabel(title: "重置筛选")
+                        }
+                        .buttonStyle(PressScale())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                } else if !session.localHits.isEmpty {
+                    Text("在线片源暂未命中“\(submitted)”，上方为本机收藏与历史匹配")
                         .dsFont(12.5, .medium, relativeTo: .footnote)
-                        .foregroundStyle(STVTheme.secondary)
-                    Spacer(minLength: 0)
+                        .foregroundStyle(STVTheme.tertiary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                        .padding(.horizontal, 16)
+                } else {
+                    DSEmptyState("无搜索结果", systemImage: "magnifyingglass", message: "没有找到与“\(submitted)”相关的内容")
+                }
+            } else if groupSameTitle {
+                RankedGroupedSearchGrid(
+                    groups: groups,
+                    displayName: displayName(for:),
+                    selectedSourceFilter: selectedSourceFilter,
+                    hasMore: selectedSourceFilter == nil && session.hasMore,
+                    loading: session.isLoadingMore,
+                    onOpenMulti: { pickedGroup = $0 },
+                    loadMore: { session.loadMore() }
+                )
+            } else {
+                NumberedGrid(
+                    items: flats,
+                    numbered: false,
+                    hasMore: selectedSourceFilter == nil && session.hasMore,
+                    loading: session.isLoadingMore
+                ) { session.loadMore() }
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    private var streamingHeaderBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if session.isSearching {
+                    PulsingLiveDot(color: STVTheme.accent, reduceMotion: reduceMotion)
+                    Text("并发搜源 \(session.completedCount)/\(session.totalSources) · \(session.elapsedMs)ms · 已命中 \(session.groups.count) 部")
+                        .dsFont(12.5, .semibold, relativeTo: .footnote)
+                        .monospacedDigit()
+                        .foregroundStyle(STVTheme.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.84)
+                } else {
+                    Image(systemName: session.fromCache ? "bolt.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(session.fromCache ? STVTheme.accent : STVTheme.ok)
+                    if let filtered = selectedSourceFilter {
+                        Text("仅看 \(displayName(for: filtered)) · \(groupSameTitle ? displayedGroups.count : displayedFlatItems.count) 项")
+                            .dsFont(12.5, .semibold, relativeTo: .footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(STVTheme.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    } else {
+                        Text("并发搜源 \(session.completedCount)/\(session.totalSources) · \(session.elapsedMs)ms · 已命中 \(session.groups.count) 部")
+                            .dsFont(12.5, .medium, relativeTo: .footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(STVTheme.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if session.fromCache {
+                    HStack(spacing: 5) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("缓存秒开")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .foregroundStyle(STVTheme.accent)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(STVTheme.accentSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(STVTheme.accentLine, lineWidth: 0.7))
+
+                        Button {
+                            DS.tick()
+                            run(forceRefresh: true)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(STVTheme.accent)
+                                .frame(width: 26, height: 26)
+                                .background(STVTheme.glass, in: Circle())
+                                .overlay(Circle().strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityLabel("强制刷新搜索")
+                    }
+                    .fixedSize()
+                } else if !session.isSearching && session.totalSources > 0 {
                     Button {
                         DS.tick()
-                        withAnimation(DS.select) { groupSameTitle.toggle() }
+                        run(forceRefresh: true)
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: groupSameTitle ? "square.stack.3d.up.fill" : "square.grid.2x2")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(groupSameTitle ? "同名聚合" : "平铺显示")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundStyle(groupSameTitle ? STVTheme.accent : STVTheme.secondary)
-                        .padding(.horizontal, 10).frame(height: 28)
-                        .background(groupSameTitle ? STVTheme.accentSoft : STVTheme.glass, in: Capsule())
-                        .overlay(Capsule().strokeBorder(groupSameTitle ? STVTheme.accentLine : STVTheme.cardBorder, lineWidth: 0.8))
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(STVTheme.secondary)
+                            .frame(width: 26, height: 26)
+                            .background(STVTheme.glass, in: Circle())
+                            .overlay(Circle().strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
                     }
                     .buttonStyle(PressScale())
-                    .accessibilityIdentifier("search.groupToggle")
+                    .accessibilityLabel("重新搜索")
+                }
+            }
+
+            if session.isSearching && session.totalSources > 0 {
+                let ratio = min(1.0, max(0.06, Double(session.completedCount) / Double(max(1, session.totalSources))))
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(STVTheme.glass)
+                        Capsule()
+                            .fill(STVTheme.accent)
+                            .frame(width: geo.size.width * ratio)
+                            .animation(DS.motion(.easeOut(duration: 0.22), reduce: reduceMotion), value: ratio)
+                    }
+                }
+                .frame(height: 3)
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var liveSourceStatusStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if selectedSourceFilter != nil {
+                    Button {
+                        DS.tick()
+                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
+                            selectedSourceFilter = nil
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("全部源")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(STVTheme.accent)
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(STVTheme.accentSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(STVTheme.accentLine, lineWidth: 0.8))
+                    }
+                    .buttonStyle(PressScale())
+                }
+
+                ForEach(session.sourceStatuses) { status in
+                    sourceStatusPill(status)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    private func sourceStatusPill(_ status: SourceSearchStatus) -> some View {
+        let name = displayName(for: status.source)
+        switch status.state {
+        case .pending:
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+                    .frame(width: 11, height: 11)
+                Text(name)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(STVTheme.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(STVTheme.glass, in: Capsule())
+            .overlay(Capsule().strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
+
+        case .success(let count, let latencyMs):
+            let active = selectedSourceFilter == status.source
+            let hasHits = count > 0
+            Button {
+                DS.tick()
+                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
+                    selectedSourceFilter = active ? nil : status.source
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(active ? STVTheme.accent : (hasHits ? STVTheme.ok : STVTheme.tertiary))
+                        .frame(width: 6, height: 6)
+                    Text("\(name) \(count) · \(latencyMs)ms")
+                        .font(.system(size: 11.5, weight: active || hasHits ? .semibold : .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(active ? STVTheme.accent : (hasHits ? STVTheme.text : STVTheme.secondary))
+                        .lineLimit(1)
+                    if active {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(STVTheme.accent)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(
+                    active ? STVTheme.accentSoft : (hasHits ? STVTheme.okSoft : STVTheme.glass),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        active ? STVTheme.accent : (hasHits ? STVTheme.ok.opacity(0.32) : STVTheme.cardBorder),
+                        lineWidth: active ? 1 : 0.7
+                    )
+                )
+            }
+            .buttonStyle(PressScale())
+
+        case .timeout:
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(STVTheme.accentWarm)
+                    .frame(width: 6, height: 6)
+                Text("\(name) 超时")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(STVTheme.accentWarm)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(STVTheme.warmSoft, in: Capsule())
+            .overlay(Capsule().strokeBorder(STVTheme.accentWarm.opacity(0.32), lineWidth: 0.7))
+
+        case .circuitOpen:
+            HStack(spacing: 4) {
+                Image(systemName: "bolt.slash.fill")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(DSTone.danger)
+                Text("\(name) 熔断")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(DSTone.danger)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(DSTone.dangerSoft, in: Capsule())
+            .overlay(Capsule().strokeBorder(DSTone.danger.opacity(0.32), lineWidth: 0.7))
+
+        case .failed(let reason):
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(DSTone.danger.opacity(0.8))
+                    .frame(width: 6, height: 6)
+                Text("\(name) 失败")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(DSTone.danger.opacity(0.9))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(DSTone.dangerSoft.opacity(0.7), in: Capsule())
+            .overlay(Capsule().strokeBorder(DSTone.danger.opacity(0.24), lineWidth: 0.7))
+            .accessibilityHint(reason)
+        }
+    }
+
+    private func sortIcon(for mode: SearchSortMode) -> String {
+        switch mode {
+        case .relevance: return "sparkles"
+        case .sources: return "square.stack.3d.up"
+        case .episodes: return "list.number"
+        case .newest: return "clock"
+        }
+    }
+
+    private var filterAndSortBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(SearchSortMode.allCases) { mode in
+                    let active = session.sortMode == mode
+                    Button {
+                        DS.tick()
+                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
+                            session.sortMode = mode
+                            session.applyFiltersAndSort()
+                        }
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: sortIcon(for: mode))
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(mode.title)
+                                .font(.system(size: 12, weight: active ? .bold : .medium))
+                        }
+                        .foregroundStyle(active ? STVTheme.accent : STVTheme.secondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(active ? STVTheme.accentSoft : STVTheme.glass, in: Capsule())
+                        .overlay(Capsule().strokeBorder(active ? STVTheme.accentLine : STVTheme.cardBorder, lineWidth: 0.8))
+                    }
+                    .buttonStyle(PressScale())
+                }
+
+                Rectangle()
+                    .fill(STVTheme.hairline)
+                    .frame(width: 1, height: 15)
+                    .padding(.horizontal, 2)
+
+                ForEach(SearchTypeFilter.allCases) { filter in
+                    let active = session.typeFilter == filter
+                    Button {
+                        DS.tick()
+                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
+                            session.typeFilter = filter
+                            session.applyFiltersAndSort()
+                        }
+                    } label: {
+                        Text(filter.title)
+                            .font(.system(size: 12, weight: active ? .bold : .medium))
+                            .foregroundStyle(active ? STVTheme.onAccent : STVTheme.secondary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(active ? STVTheme.accent : STVTheme.glass, in: Capsule())
+                            .overlay(Capsule().strokeBorder(active ? Color.clear : STVTheme.cardBorder, lineWidth: 0.8))
+                    }
+                    .buttonStyle(PressScale())
+                }
+
+                Rectangle()
+                    .fill(STVTheme.hairline)
+                    .frame(width: 1, height: 15)
+                    .padding(.horizontal, 2)
+
+                Button {
+                    DS.tick()
+                    withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { groupSameTitle.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: groupSameTitle ? "square.stack.3d.up.fill" : "square.grid.2x2")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(groupSameTitle ? "同名聚合" : "平铺显示")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(groupSameTitle ? STVTheme.accent : STVTheme.secondary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(groupSameTitle ? STVTheme.accentSoft : STVTheme.glass, in: Capsule())
+                    .overlay(Capsule().strokeBorder(groupSameTitle ? STVTheme.accentLine : STVTheme.cardBorder, lineWidth: 0.8))
+                }
+                .buttonStyle(PressScale())
+                .accessibilityIdentifier("search.groupToggle")
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private var localHitsShelf: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(STVTheme.accent)
+                Text("本机收藏与历史秒搜")
+                    .dsFont(12.5, .bold, relativeTo: .footnote)
+                    .foregroundStyle(STVTheme.text)
+                Text("\(session.localHits.count)")
+                    .font(.system(size: 11, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(STVTheme.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(STVTheme.accentSoft, in: Capsule())
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(session.localHits, id: \.id) { item in
+                        localHitCard(item)
+                    }
                 }
                 .padding(.horizontal, 16)
-
-                if groupSameTitle {
-                    GroupedSearchGrid(
-                        groups: groups,
-                        displayName: displayName(for:),
-                        hasMore: pager.hasMore,
-                        loading: pager.isLoading,
-                        onOpenMulti: { pickedGroup = $0 },
-                        loadMore: { pager.loadMore() }
-                    )
-                } else {
-                    NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }
-                }
-            } else {
-                NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }
             }
-        }.padding(.vertical, 8)
+        }
+    }
+
+    private func localHitCard(_ item: HGSeries) -> some View {
+        let prog = LibraryStore.shared.progress(for: item)
+        let fav = LibraryStore.shared.isFavorite(item)
+        return HStack(spacing: 9) {
+            NavigationLink(value: Route.series(item)) {
+                HStack(spacing: 9) {
+                    CoverView(url: item.cover, corner: 8, maxPixelSize: CoverPixels.thumb)
+                        .frame(width: 40, height: 54)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                            .dsFont(13.5, .semibold, relativeTo: .footnote)
+                            .foregroundStyle(STVTheme.text)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(displayName(for: item.source))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(STVTheme.accent)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(STVTheme.accentSoft, in: Capsule())
+                            if let prog {
+                                Text(Fmt.resume(prog))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(STVTheme.secondary)
+                                    .lineLimit(1)
+                            } else if fav {
+                                Text("已收藏")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(STVTheme.favorite)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 132, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                DS.tick()
+                Router.push(.play(item, prog?.episodeIndex))
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(STVTheme.onAccent)
+                    .frame(width: 28, height: 28)
+                    .background(STVTheme.accent, in: Circle())
+            }
+            .buttonStyle(PressScale())
+            .accessibilityLabel("立即播放 \(item.title)")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
+    }
+
+    private var streamingSkeletonGrid: some View {
+        let cols = layout.posterGridItems(spacing: 10)
+        return LazyVGrid(columns: cols, spacing: 16) {
+            ForEach(0..<(cols.count * 2), id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 6) {
+                    ShimmerBlock().aspectRatio(3/4, contentMode: .fit)
+                    ShimmerBlock(corner: 5).frame(height: 12)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
     }
 
     @ViewBuilder private var suggestionList: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(suggestions, id: \.id) { item in
-                NavigationLink(value: Route.series(item)) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(STVTheme.tertiary)
-                        Text(item.title).dsFont(15, relativeTo: .subheadline).foregroundStyle(STVTheme.text).lineLimit(1)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: 12) {
+            if !localSuggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(STVTheme.accent)
+                        Text("本机收藏与历史秒搜")
+                            .dsFont(12.5, .bold, relativeTo: .footnote)
+                            .foregroundStyle(STVTheme.accent)
                         Spacer(minLength: 0)
-                        Image(systemName: "arrow.up.left").font(.caption2).foregroundStyle(STVTheme.tertiary)
+                        Text("\(localSuggestions.count) 条直达")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(STVTheme.tertiary)
                     }
-                    .padding(.horizontal, 16).frame(minHeight: 48)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
+
+                    Hairline().padding(.horizontal, 16)
+
+                    ForEach(localSuggestions, id: \.id) { item in
+                        let prog = LibraryStore.shared.progress(for: item)
+                        let fav = LibraryStore.shared.isFavorite(item)
+                        HStack(spacing: 10) {
+                            NavigationLink(value: Route.series(item)) {
+                                HStack(spacing: 10) {
+                                    CoverView(url: item.cover, corner: 7, maxPixelSize: CoverPixels.thumb)
+                                        .frame(width: 34, height: 46)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(item.title)
+                                            .dsFont(14.5, .semibold, relativeTo: .subheadline)
+                                            .foregroundStyle(STVTheme.text)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(displayName(for: item.source))
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(STVTheme.accent)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(STVTheme.accentSoft, in: Capsule())
+                                            if let prog {
+                                                Text(Fmt.resume(prog))
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                    .foregroundStyle(STVTheme.secondary)
+                                                    .lineLimit(1)
+                                            } else if fav {
+                                                HStack(spacing: 2.5) {
+                                                    Image(systemName: "heart.fill")
+                                                        .font(.system(size: 9))
+                                                    Text("已收藏")
+                                                        .font(.system(size: 11, weight: .medium))
+                                                }
+                                                .foregroundStyle(STVTheme.favorite)
+                                            } else {
+                                                let meta = Fmt.meta(item)
+                                                if !meta.isEmpty {
+                                                    Text(meta)
+                                                        .font(.system(size: 11.5))
+                                                        .foregroundStyle(STVTheme.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(DSRowPress())
+
+                            Button {
+                                DS.tick()
+                                Router.push(.play(item, prog?.episodeIndex))
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("续播")
+                                        .font(.system(size: 11.5, weight: .bold))
+                                }
+                                .foregroundStyle(STVTheme.accent)
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
+                                .background(STVTheme.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(PressScale())
+                            .accessibilityLabel("播放 \(item.title)")
+                        }
+                        .padding(.horizontal, 14)
+
+                        if item.id != localSuggestions.last?.id {
+                            Hairline().padding(.leading, 58)
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .dsCard(18)
+            }
+
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !localSuggestions.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(STVTheme.secondary)
+                            Text("搜索建议")
+                                .dsFont(12, .semibold, relativeTo: .footnote)
+                                .foregroundStyle(STVTheme.secondary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 11)
+                        .padding(.bottom, 7)
+                        Hairline().padding(.horizontal, 16)
+                    }
+
+                    ForEach(suggestions, id: \.id) { item in
+                        NavigationLink(value: Route.series(item)) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(STVTheme.tertiary)
+                                Text(item.title).dsFont(15, relativeTo: .subheadline).foregroundStyle(STVTheme.text).lineLimit(1)
+                                Spacer(minLength: 0)
+                                Image(systemName: "arrow.up.left").font(.caption2).foregroundStyle(STVTheme.tertiary)
+                            }
+                            .padding(.horizontal, 16).frame(minHeight: 48)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(DSRowPress())
+                        if item.id != suggestions.last?.id { Hairline().padding(.leading, 42) }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .dsCard(18)
+            }
+
+            if !trimmedQuery.isEmpty && !trimmedQuery.hasPrefix("@") {
+                Button {
+                    DS.tick()
+                    submit()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkle.magnifyingglass")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(STVTheme.accent)
+                        Text("在\(activeScopeTitle)搜索“\(trimmedQuery)”")
+                            .dsFont(14, .semibold, relativeTo: .subheadline)
+                            .foregroundStyle(STVTheme.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(STVTheme.tertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 46)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(DSRowPress())
-                if item.id != suggestions.last?.id { Hairline().padding(.leading, 42) }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .dsCard(16)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .dsCard(18)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
     }
 
     private func retriggerSearchIfNeeded() {
-        if !submitted.isEmpty { run() }
-        else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !query.hasPrefix("@") { submit() }
+        if !submitted.isEmpty {
+            run()
+        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !query.hasPrefix("@") {
+            submit()
+        } else {
+            session.cancel()
+            localSuggestions = []
+        }
     }
 
     private func smartSourceStrip(sources: [DramaSource]) -> some View {
@@ -683,8 +1361,17 @@ struct SearchView: View {
         suggestionTask?.cancel()
         suggestions = []
         let q = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard case .single(let activeSingle) = scopeMode else { return }
-        guard submitted.isEmpty, !q.isEmpty, !q.hasPrefix("@"), let pid = activeSingle.pluginID, PluginRuntime.supportsCapability(pid, "suggestions") else { return }
+        guard submitted.isEmpty, !q.isEmpty, !q.hasPrefix("@") else {
+            localSuggestions = []
+            return
+        }
+
+        // Instant zero-latency local favorites & history matches across all scopes (.all / .folder / .single)
+        localSuggestions = LocalLibraryIndex.instantMatches(query: q, limit: 5)
+
+        guard case .single(let activeSingle) = scopeMode,
+              let pid = activeSingle.pluginID,
+              PluginRuntime.supportsCapability(pid, "suggestions") else { return }
         let currentSource = activeSingle
         suggestionTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -715,42 +1402,36 @@ struct SearchView: View {
             }
         }
 
-        suggestionTask?.cancel(); suggestions = []
-        LibraryStore.shared.addSearch(q); submitted = q; run()
+        suggestionTask?.cancel()
+        suggestions = []
+        localSuggestions = []
+        LibraryStore.shared.addSearch(q)
+        submitted = q
+        run()
     }
 
-    private func searchOneSource(_ src: DramaSource, keyword: String, page: Int, cursor: String?) async throws -> HGPage {
-        if src.pluginID != nil {
-            return try await JSVideoProvider(source: src).search(keyword, page: page, cursor: cursor)
-        } else if let p = Sites.provider(src) {
-            return try await p.search(keyword, page: page)
-        }
-        return HGPage(items: [], hasMore: false)
-    }
+    private func run(forceRefresh: Bool = false) {
+        let q = submitted
+        guard !q.isEmpty else { return }
 
-    private func run() {
-        let q = submitted; guard !q.isEmpty else { return }
-        final class PageBox: @unchecked Sendable { var next = 1 }
-        let pageBox = PageBox()
+        let targets: [DramaSource]
+        let scopeKey: String
 
         switch scopeMode {
         case .single(let currentSource):
-            pager.reset { prev, seen in
-                let p = seen.isEmpty ? 1 : pageBox.next
-                let res = try await searchOneSource(currentSource, keyword: q, page: p, cursor: seen.isEmpty ? nil : prev.nextCursor)
-                pageBox.next = p + 1
-                return res
+            guard gate.searchSources.contains(currentSource) else {
+                lastRunKey = ""
+                session.clear()
+                return
             }
+            targets = [currentSource]
+            scopeKey = "single:\(currentSource.rawValue)"
 
         case .folder(let fid):
             let folderKeys = Set(gate.homeFolders.first(where: { $0.id == fid })?.sourceKeys ?? [])
-            let targets = gate.searchSources.filter { folderKeys.contains("site:" + $0.rawValue) }
-            let effectiveTargets = targets.isEmpty ? Array(gate.searchSources.prefix(6)) : targets
-            pager.reset { _, seen in
-                let p = seen.isEmpty ? 1 : pageBox.next
-                pageBox.next = p + 1
-                return await searchConcurrent(sources: effectiveTargets, keyword: q, page: p)
-            }
+            let matched = gate.searchSources.filter { folderKeys.contains("site:" + $0.rawValue) }
+            targets = matched.isEmpty ? Array(gate.searchSources.prefix(12)) : matched
+            scopeKey = "folder:\(fid)"
 
         case .all:
             let pinnedSet = Set(gate.pinnedSearchSources)
@@ -759,42 +1440,24 @@ struct SearchView: View {
                 if pa != pb { return pa }
                 return false
             }
-            let targets = Array(ordered.prefix(8))
-            pager.reset { _, seen in
-                let p = seen.isEmpty ? 1 : pageBox.next
-                pageBox.next = p + 1
-                return await searchConcurrent(sources: targets, keyword: q, page: p)
-            }
+            targets = Array(ordered.prefix(12))
+            scopeKey = "all"
         }
+
+        guard !targets.isEmpty else {
+            lastRunKey = ""
+            session.clear()
+            return
+        }
+        let runKey = "\(scopeKey)|\(q)|\(targets.map(\.rawValue).joined(separator: ","))"
+        if !forceRefresh && runKey == lastRunKey && (session.isSearching || !session.groups.isEmpty || !session.sourceStatuses.isEmpty) {
+            return
+        }
+        lastRunKey = runKey
+        selectedSourceFilter = nil
+        session.start(query: q, sources: targets, scopeKey: scopeKey, forceRefresh: forceRefresh)
     }
 
-    private func searchConcurrent(sources: [DramaSource], keyword: String, page: Int) async -> HGPage {
-        await withTaskGroup(of: (Int, HGPage?).self) { group in
-            for (idx, src) in sources.enumerated() {
-                group.addTask {
-                    let res = try? await self.searchOneSource(src, keyword: keyword, page: page, cursor: nil)
-                    return (idx, res)
-                }
-            }
-            var buckets: [(Int, HGPage)] = []
-            for await (idx, pageRes) in group {
-                if let pageRes, !pageRes.items.isEmpty {
-                    buckets.append((idx, pageRes))
-                }
-            }
-            buckets.sort { $0.0 < $1.0 }
-            var merged: [HGSeries] = []
-            var seen = Set<String>()
-            var anyMore = false
-            for (_, b) in buckets {
-                if b.hasMore { anyMore = true }
-                for item in b.items where seen.insert(item.id).inserted {
-                    merged.append(item)
-                }
-            }
-            return HGPage(items: merged, hasMore: anyMore && !merged.isEmpty)
-        }
-    }
     private func loadHot() async {
         let candidates = PluginStore.shared.visiblePlugins.filter { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }
         let chosen = candidates.first(where: { !$0.manifest.adult && ($0.cachedCategories.contains(where: { $0.id.contains("hot_search") || $0.isRank }) || PluginRuntime.supportsCapability($0.id, "peopleRank")) })
@@ -871,12 +1534,41 @@ struct SeededRNG: RandomNumberGenerator {
     mutating func next() -> UInt64 { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state }
 }
 
-private struct GroupedSearchGrid: View {
-    let groups: [SearchResultGroup]
+private struct PulsingLiveDot: View {
+    let color: Color
+    let reduceMotion: Bool
+    @State private var pulsing = false
+
+    var body: some View {
+        ZStack {
+            if !reduceMotion {
+                Circle()
+                    .fill(color.opacity(0.34))
+                    .frame(width: 12, height: 12)
+                    .scaleEffect(pulsing ? 1.38 : 0.72)
+                    .opacity(pulsing ? 0.0 : 0.9)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+        }
+        .frame(width: 12, height: 12)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeOut(duration: 1.05).repeatForever(autoreverses: false)) {
+                pulsing = true
+            }
+        }
+    }
+}
+
+private struct RankedGroupedSearchGrid: View {
+    let groups: [RankedSearchGroup]
     let displayName: (DramaSource) -> String
+    var selectedSourceFilter: DramaSource? = nil
     var hasMore = false
     var loading = false
-    let onOpenMulti: (SearchResultGroup) -> Void
+    let onOpenMulti: (RankedSearchGroup) -> Void
     var loadMore: () -> Void = {}
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.zoomNS) private var ns
@@ -884,22 +1576,43 @@ private struct GroupedSearchGrid: View {
     private var landscape: Bool { groups.first?.primary.isLandscapeCover ?? false }
     private var cols: [GridItem] { landscape ? layout.wideGridItems(spacing: 10) : layout.posterGridItems(spacing: 10) }
 
+    private func displaySeries(for g: RankedSearchGroup) -> HGSeries {
+        if let src = selectedSourceFilter,
+           let matched = g.items.first(where: { $0.source == src }) {
+            return matched
+        }
+        return g.primary
+    }
+
+    private func primaryHighlightTag(for g: RankedSearchGroup) -> String? {
+        if g.matchHighlights.contains("精确命中") { return "精确命中" }
+        if g.matchHighlights.contains("多源共振") || g.sourceCount >= 2 { return "多源共振" }
+        if let first = g.matchHighlights.first(where: {
+            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty && t != "包含命中" && t.count <= 10
+        }) {
+            return first.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
     var body: some View {
         let trigger = groups.dropLast(max(0, min(groups.count - 1, cols.count * 3))).last?.id
         LazyVGrid(columns: cols, spacing: 16) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { i, g in
+                let series = displaySeries(for: g)
                 Group {
                     if g.sourceCount > 1 {
                         Button {
                             DS.tick()
                             onOpenMulti(g)
                         } label: {
-                            cardBody(for: g)
+                            cardBody(for: g, series: series)
                         }
                         .buttonStyle(PressScale(scale: 0.97))
                     } else {
-                        NavigationLink(value: Route.series(g.primary)) {
-                            cardBody(for: g)
+                        NavigationLink(value: Route.series(series)) {
+                            cardBody(for: g, series: series)
                         }
                         .buttonStyle(PressScale(scale: 0.97))
                     }
@@ -921,9 +1634,9 @@ private struct GroupedSearchGrid: View {
         }
     }
 
-    private func cardBody(for g: SearchResultGroup) -> some View {
-        let series = g.primary
-        return VStack(alignment: .leading, spacing: 6) {
+    private func cardBody(for g: RankedSearchGroup, series: HGSeries) -> some View {
+        let tag = primaryHighlightTag(for: g)
+        return VStack(alignment: .leading, spacing: 5) {
             Color.clear
                 .aspectRatio(series.isLandscapeCover ? 16/10 : 3/4, contentMode: .fit)
                 .overlay { CoverView(url: series.cover, corner: 0, maxPixelSize: series.isLandscapeCover ? CoverPixels.wide : CoverPixels.poster) }
@@ -959,67 +1672,242 @@ private struct GroupedSearchGrid: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .zoomSource(series.id, ns)
-            Text(series.title).font(.subheadline.weight(.medium)).foregroundStyle(STVTheme.text).lineLimit(series.isLandscapeCover ? 2 : 1)
+
+            Text(series.title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(STVTheme.text)
+                .lineLimit(series.isLandscapeCover ? 2 : 1)
                 .multilineTextAlignment(.leading)
+
+            if let tag {
+                HStack(spacing: 4) {
+                    Text(tag)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(STVTheme.accent)
+                        .lineLimit(1)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(STVTheme.accentSoft, in: Capsule())
+                    if g.sourceCount > 1 {
+                        Text(displayName(series.source))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(STVTheme.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+            }
         }
         .contentShape(Rectangle())
     }
 }
 
 private struct SearchGroupSourcesSheet: View {
-    let group: SearchResultGroup
+    let group: RankedSearchGroup
+    let sourceStatuses: [SourceSearchStatus]
+    let highlightedSource: DramaSource?
     let displayName: (DramaSource) -> String
     let onSelect: (HGSeries) -> Void
+    let onQuickPlay: (HGSeries) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var healthSnapshot: [String: HostHealthMetric] = [:]
+
+    private struct HealthBadge {
+        let label: String
+        let fg: Color
+        let bg: Color
+    }
+
+    private var orderedItems: [HGSeries] {
+        guard let highlightedSource else { return group.items }
+        let matched = group.items.filter { $0.source == highlightedSource }
+        let rest = group.items.filter { $0.source != highlightedSource }
+        return matched + rest
+    }
+
+    private func metric(for source: DramaSource) -> HostHealthMetric? {
+        let siteHost = source.siteHost.lowercased()
+        if !siteHost.isEmpty, let m = healthSnapshot[siteHost] { return m }
+        if let m = healthSnapshot[source.rawValue] { return m }
+        if let m = healthSnapshot[source.rawValue.lowercased()] { return m }
+        if let m = healthSnapshot["source:" + source.rawValue] { return m }
+        if let m = healthSnapshot["site:" + source.rawValue] { return m }
+        if let pid = source.pluginID {
+            if let m = healthSnapshot[pid] { return m }
+            if let hosts = PluginStore.snapshot(pid)?.manifest.permissions.http {
+                for rawHost in hosts {
+                    let clean = rawHost.replacingOccurrences(of: "*.", with: "").lowercased()
+                    if let m = healthSnapshot[clean] { return m }
+                    if let hit = healthSnapshot.first(where: { $0.key.lowercased().hasSuffix(clean) })?.value {
+                        return hit
+                    }
+                }
+            }
+        }
+        if let ck = source.cmsKey,
+           let api = CMSStore.site(ck)?.api,
+           let host = URL(string: api)?.host?.lowercased(),
+           let m = healthSnapshot[host] {
+            return m
+        }
+        return nil
+    }
+
+    private func liveLatencyMs(for source: DramaSource) -> Int? {
+        for status in sourceStatuses where status.source == source {
+            if case .success(_, let latencyMs) = status.state {
+                return latencyMs
+            }
+        }
+        return nil
+    }
+
+    private func healthBadge(for source: DramaSource) -> HealthBadge? {
+        let regMetric = metric(for: source)
+        let liveMs = liveLatencyMs(for: source)
+
+        if let m = regMetric {
+            let ms = m.ewmaLatencyMs > 0 ? Int(m.ewmaLatencyMs.rounded()) : (liveMs ?? 0)
+            let normScore = m.score > 1.0 ? (m.score / 100.0) : m.score
+            let grade: String
+            let fg: Color
+            let bg: Color
+            if normScore >= 0.75 && (ms <= 0 || ms < 1200) {
+                grade = "优"
+                fg = STVTheme.ok
+                bg = STVTheme.okSoft
+            } else if normScore >= 0.45 && (ms <= 0 || ms < 3000) {
+                grade = "良"
+                fg = STVTheme.accentWarm
+                bg = STVTheme.warmSoft
+            } else {
+                grade = "慢"
+                fg = DSTone.danger
+                bg = DSTone.dangerSoft
+            }
+            let text = ms > 0 ? "\(ms)ms · \(grade)" : grade
+            return HealthBadge(label: text, fg: fg, bg: bg)
+        }
+
+        if let ms = liveMs, ms > 0 {
+            if ms < 800 {
+                return HealthBadge(label: "\(ms)ms · 优", fg: STVTheme.ok, bg: STVTheme.okSoft)
+            } else if ms < 2200 {
+                return HealthBadge(label: "\(ms)ms · 良", fg: STVTheme.accentWarm, bg: STVTheme.warmSoft)
+            } else {
+                return HealthBadge(label: "\(ms)ms · 慢", fg: DSTone.danger, bg: DSTone.dangerSoft)
+            }
+        }
+
+        return nil
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 10) {
-                    ForEach(group.items) { item in
-                        Button {
-                            DS.tick()
-                            onSelect(item)
-                        } label: {
-                            HStack(spacing: 12) {
-                                CoverView(url: item.cover, corner: 8, maxPixelSize: CoverPixels.thumb)
-                                    .frame(width: 48, height: 64)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(displayName(item.source))
-                                            .font(.system(size: 11.5, weight: .bold))
-                                            .foregroundStyle(STVTheme.accent)
-                                            .padding(.horizontal, 7).padding(.vertical, 2.5)
-                                            .background(STVTheme.accentSoft, in: Capsule())
-                                        if let sub = item.subtitle, !sub.isEmpty {
-                                            Text(sub)
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundStyle(STVTheme.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    if !group.matchHighlights.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(group.matchHighlights, id: \.self) { tag in
+                                    Text(tag)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(STVTheme.accent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(STVTheme.accentSoft, in: Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    ForEach(orderedItems) { item in
+                        let isHighlighted = highlightedSource == item.source
+                        let badge = healthBadge(for: item.source)
+                        let prog = LibraryStore.shared.progress(for: item)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                DS.tick()
+                                onSelect(item)
+                            } label: {
+                                HStack(spacing: 11) {
+                                    CoverView(url: item.cover, corner: 8, maxPixelSize: CoverPixels.thumb)
+                                        .frame(width: 48, height: 64)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 5) {
+                                            Text(displayName(item.source))
+                                                .font(.system(size: 11.5, weight: .bold))
+                                                .foregroundStyle(STVTheme.accent)
                                                 .lineLimit(1)
+                                                .padding(.horizontal, 7).padding(.vertical, 2.5)
+                                                .background(STVTheme.accentSoft, in: Capsule())
+
+                                            if let badge {
+                                                Text(badge.label)
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(badge.fg)
+                                                    .lineLimit(1)
+                                                    .fixedSize()
+                                                    .padding(.horizontal, 6.5).padding(.vertical, 2.5)
+                                                    .background(badge.bg, in: Capsule())
+                                            }
+                                        }
+                                        Text(item.title)
+                                            .dsFont(14.5, .semibold, relativeTo: .subheadline)
+                                            .foregroundStyle(STVTheme.text)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            let meta = Fmt.meta(item)
+                                            let detail = !meta.isEmpty ? meta : (item.subtitle ?? "")
+                                            if !detail.isEmpty {
+                                                Text(detail)
+                                                    .dsFont(12, relativeTo: .caption)
+                                                    .foregroundStyle(STVTheme.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            if let prog {
+                                                Text(Fmt.resume(prog))
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundStyle(STVTheme.accent)
+                                                    .lineLimit(1)
+                                            }
                                         }
                                     }
-                                    Text(item.title)
-                                        .dsFont(14.5, .semibold, relativeTo: .subheadline)
-                                        .foregroundStyle(STVTheme.text)
-                                        .lineLimit(1)
-                                    let meta = Fmt.meta(item)
-                                    if !meta.isEmpty {
-                                        Text(meta)
-                                            .dsFont(12, relativeTo: .caption)
-                                            .foregroundStyle(STVTheme.secondary)
-                                            .lineLimit(1)
-                                    }
+                                    Spacer(minLength: 0)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(STVTheme.tertiary)
                                 }
-                                Spacer(minLength: 0)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(STVTheme.tertiary)
+                                .contentShape(Rectangle())
                             }
-                            .padding(10)
-                            .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
+                            .buttonStyle(PressScale(scale: 0.99))
+
+                            Button {
+                                DS.tick()
+                                onQuickPlay(item)
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                    Text("秒播")
+                                        .font(.system(size: 12, weight: .bold))
+                                }
+                                .foregroundStyle(STVTheme.onAccent)
+                                .padding(.horizontal, 10)
+                                .frame(height: 32)
+                                .background(STVTheme.accent, in: Capsule())
+                                .fixedSize()
+                            }
+                            .buttonStyle(PressScale())
+                            .accessibilityLabel("快速播放 \(displayName(item.source))")
                         }
-                        .buttonStyle(PressScale(scale: 0.99))
+                        .padding(10)
+                        .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(isHighlighted ? STVTheme.accentLine : STVTheme.cardBorder, lineWidth: isHighlighted ? 1.1 : 0.7)
+                        )
                     }
                 }
                 .padding(16)
@@ -1031,6 +1919,9 @@ private struct SearchGroupSourcesSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { dismiss() }
                 }
+            }
+            .task {
+                healthSnapshot = await SourceHealthRegistry.shared.snapshot()
             }
         }
         .presentationDetents([.medium, .large])
@@ -1101,7 +1992,7 @@ private struct SearchSourcePickerSheet: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "globe")
-                                    Text("全站智能并发搜（前 8 源）")
+                                    Text("全站智能并发搜（前 12 源 · 边搜边显）")
                                         .font(.system(size: 13.5, weight: .semibold))
                                     Spacer()
                                     if activeScope == .all {

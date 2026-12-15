@@ -109,6 +109,7 @@ struct DramaDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appVisualTheme) private var visualTheme
+    @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
 
     /// Scroll bookkeeping that must not invalidate the page.
     private final class ScrollTrack { var turn: CGFloat = 0 }
@@ -253,10 +254,15 @@ struct DramaDetailView: View {
         .compatOnChange(of: detail?.episodes.count) { settle() }
         .task(id: detail?.seriesId) {
             guard let d = detail else { return }
+            realtimeSubs.markRead(series.id)
+            let loadsLongVideoSources = isSingleLongVideoWithSources(d)
+            if !loadsLongVideoSources {
+                prewarmCurrentLine(for: d)
+            }
             if series.source.isTVBox {
                 return // lines and episodes come with the detail
             }
-            if series.source.isLongVideo, d.episodes.count <= 1 {
+            if loadsLongVideoSources {
                 await loadSources(d)
             }
             seasons = await SeasonStore.seasons(for: d, series: series)
@@ -348,6 +354,7 @@ struct DramaDetailView: View {
                                     }
                                 }
                                 DetailHeart(series: series, size: 48, id: "detail.favorite")
+                                detailTrackButton(d, size: 48, id: "detail.track")
                                 if canSwitchSource {
                                     DetailSwitchSourceButton(size: 48, id: "detail.switchSource") { showSwitchSource = true }
                                 }
@@ -591,6 +598,7 @@ struct DramaDetailView: View {
                         }
                     }
                     DetailHeart(series: series, size: 48, id: "detail.favorite")
+                    detailTrackButton(d, size: 48, id: "detail.track")
                     if canSwitchSource {
                         DetailSwitchSourceButton(size: 48, id: "detail.switchSource") { showSwitchSource = true }
                     }
@@ -613,7 +621,7 @@ struct DramaDetailView: View {
     @ViewBuilder private func detailBody(_ d: HGSeriesDetail, showActions: Bool = true) -> some View {
         if showActions {
             let hidePlay = !d.blocks.isEmpty || !d.nestedItems.isEmpty
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 if !hidePlay {
                     if d.isUpcoming {
                         DetailReserveButton(series: series, detail: d, height: 50)
@@ -622,6 +630,7 @@ struct DramaDetailView: View {
                     }
                 }
                 DetailHeart(series: series, size: 50, id: "detail.favorite")
+                detailTrackButton(d, size: 50, id: "detail.track")
                 if canSwitchSource {
                     DetailSwitchSourceButton(size: 50, id: "detail.switchSource") { showSwitchSource = true }
                 }
@@ -716,6 +725,42 @@ struct DramaDetailView: View {
         if !d.cast.isEmpty { castRow(d.cast).padding(.top, 24) }
     }
 
+    private func detailTrackButton(_ d: HGSeriesDetail, size: CGFloat = 50, floating: Bool = false, id: String = "detail.track") -> some View {
+        let on = realtimeSubs.isTracking(series)
+        return Button {
+            DS.tick()
+            withAnimation(DS.motion(DS.press, reduce: reduceMotion)) {
+                _ = realtimeSubs.toggleTracking(
+                    series,
+                    knownEpisodes: d.episodes.count,
+                    latestTitle: d.episodes.last?.title,
+                    latestID: d.episodes.last?.id
+                )
+            }
+        } label: {
+            let icon = Image(systemName: on ? "bell.badge.fill" : "bell")
+                .font(.system(size: 18.5, weight: .semibold))
+                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+                .compatSymbolReplace()
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+            if on {
+                icon.background {
+                    Circle().fill(STVTheme.accentSoft)
+                        .overlay(
+                            Circle().strokeBorder(STVTheme.accentLine, lineWidth: 1.0)
+                        )
+                }
+            } else {
+                icon.ymControlSurface(Circle(), floating: floating)
+            }
+        }
+        .buttonStyle(GlassPress())
+        .accessibilityLabel(on ? "取消追更" : "追更")
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityIdentifier(id)
+    }
+
     private func intro(_ text: String) -> some View {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 6) {
@@ -789,15 +834,54 @@ struct DramaDetailView: View {
         .accessibilityIdentifier("detail.lines")
     }
 
+    private func selectedLineEpisodes(_ d: HGSeriesDetail) -> [HGEpisode] {
+        let preferredID = lineID ?? PlayLinePrefs.preferred(series)
+        if let id = preferredID, let line = d.lines.first(where: { $0.id == id }), !line.episodes.isEmpty {
+            return line.episodes
+        }
+        return d.episodes
+    }
+
+    private func isSingleLongVideoWithSources(_ d: HGSeriesDetail, episodesOverride: [HGEpisode]? = nil) -> Bool {
+        !series.source.isTVBox && series.source.isLongVideo && (episodesOverride ?? selectedLineEpisodes(d)).count <= 1
+    }
+
+    private func prewarmCurrentLine(for d: HGSeriesDetail, episodesOverride: [HGEpisode]? = nil) {
+        let list = episodesOverride ?? selectedLineEpisodes(d)
+        guard !isSingleLongVideoWithSources(d, episodesOverride: list),
+              !d.isUpcoming, !d.isLive, !list.isEmpty else { return }
+        let rawResume = LibraryStore.shared.progress(for: series)?.episodeIndex ?? 0
+        let clampedIndex = min(max(0, rawResume), list.count - 1)
+        DetailPrewarmEngine.shared.prewarm(
+            series: series,
+            detail: d,
+            resumeIndex: clampedIndex,
+            episode: list[clampedIndex],
+            streamID: SitePrefs.preferredStream[series.id]
+        )
+    }
+
     private func pick(_ line: HGPlayLine) {
-        guard line.id != lineID else { return }
+        let current = detail.flatMap { d in d.lines.contains { $0.id == lineID } ? lineID : d.lines.first?.id } ?? lineID
+        guard line.id != current else { return }
         DS.tick()
         PlayLinePrefs.set(line.id, for: series)
+        DetailPrewarmEngine.shared.invalidate(seriesID: series.id)
         withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
             lineID = line.id
             namedEpisodes = series.source.isLongVideo && EpisodeGroups.named(line.episodes)
         }
         selectResumeGroup()
+        if let d = detail {
+            if isSingleLongVideoWithSources(d, episodesOverride: line.episodes) {
+                sources = []
+                sourcesError = nil
+                sourcesVerify = nil
+                Task { await loadSources(d, episodeOverride: line.episodes.first) }
+            } else {
+                prewarmCurrentLine(for: d, episodesOverride: line.episodes)
+            }
+        }
     }
 
     @ViewBuilder private func episodeSection(_ d: HGSeriesDetail) -> some View {
@@ -1019,7 +1103,13 @@ struct DramaDetailView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(PressScale(scale: 0.97))
-                    .simultaneousGesture(TapGesture().onEnded { SitePrefs.preferredStream[series.id] = s.id })
+                    .simultaneousGesture(TapGesture().onEnded {
+                        let changed = SitePrefs.preferredStream[series.id] != s.id
+                        SitePrefs.preferredStream[series.id] = s.id
+                        if changed {
+                            DetailPrewarmEngine.shared.invalidate(seriesID: series.id)
+                        }
+                    })
                 }
             }
             .padding(.horizontal, 20)
@@ -1030,11 +1120,12 @@ struct DramaDetailView: View {
         guard let d = detail else { return }
         sourcesError = nil
         sourcesVerify = nil
+        DetailPrewarmEngine.shared.invalidate(seriesID: series.id)
         Task { await loadSources(d) }
     }
 
-    private func loadSources(_ d: HGSeriesDetail) async {
-        guard let ep = d.episodes.first else { return }
+    private func loadSources(_ d: HGSeriesDetail, episodeOverride: HGEpisode? = nil) async {
+        guard let ep = episodeOverride ?? selectedLineEpisodes(d).first else { return }
         do {
             let r = try await Catalog.resolve(series, ep)
             sources = r.streams
@@ -1137,6 +1228,7 @@ struct DramaDetailView: View {
                 duration: curProg.duration
             )
         }
+        DetailPrewarmEngine.shared.invalidate(seriesID: series.id)
         showSwitchSource = false
         activeSeriesOverride = target
         detail = nil
@@ -1159,7 +1251,7 @@ struct DramaDetailView: View {
             settle()
             if Catalog.effectiveSource(for: series.source) == .hongguo {
                 let i = LibraryStore.shared.progress(for: series)?.episodeIndex ?? 0
-                if d.episodes.indices.contains(i) { HongguoClient.shared.prefetch(vids: [d.episodes[i].vid]) }
+                if d.episodes.indices.contains(i) { await HongguoClient.shared.prefetch(vids: [d.episodes[i].vid]) }
                 if let e = await Catalog.enriched(series, d), detail?.seriesId == e.seriesId { detail = e }
             }
         } catch { self.error = error }

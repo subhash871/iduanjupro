@@ -45,6 +45,11 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>fetch</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.local.STV.refresh.subscriptions</string>
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>

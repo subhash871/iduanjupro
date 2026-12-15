@@ -25,7 +25,14 @@ targets:
     type: application
     platform: iOS
     sources:
-      - STV
+      - path: STV
+        excludes:
+          - Resources/Shaders
+          - Resources/Shaders/**
+      # GPU super-resolution GLSL shaders (bundle folder "Shaders").
+      - path: STV/Resources/Shaders
+        type: folder
+        buildPhase: resources
       # Script libraries of the TVBox engine (bundle folder "tvbox").
       - path: shared/tvbox
         type: folder
@@ -83,6 +90,9 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UIBackgroundModes:
           - audio
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.local.STV.refresh.subscriptions
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

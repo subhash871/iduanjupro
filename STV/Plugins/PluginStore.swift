@@ -22,6 +22,8 @@ struct InstalledPlugin: Codable, Hashable, Identifiable {
     var cachedCategories: [PluginCategory] = []
     /// Exported functions discovered at install/load time (e.g. `danmaku`, even if omitted from `manifest.capabilities`).
     var exported: [String]? = nil
+    /// Pins the previous manifest and script together, independently of the rollback directory.
+    var rollbackHash: String? = nil
     var id: String { manifest.id }
 }
 
@@ -68,7 +70,55 @@ struct PluginSubscription: Codable, Hashable, Identifiable {
     var cms: [CMSEntry] = []
     var fetchedAt: Date?
     var error: String?
+    var etag: String? = nil
+    var lastModified: String? = nil
+    var contentSHA256: String? = nil
+    var lastLatencyMs: Int? = nil
+    var lastDiffSummary: String? = nil
+    var refreshIntervalMinutes: Int? = nil
     var id: String { url }
+}
+
+private enum PluginRollbackStore {
+    static func directory(_ id: String) -> URL {
+        PluginPaths.dir(id).appendingPathComponent(".rollback", isDirectory: true)
+    }
+
+    static func archive(_ current: InstalledPlugin) throws -> String {
+        let source = PluginPaths.dir(current.id)
+        let manifest = try Data(contentsOf: source.appendingPathComponent("manifest.json"))
+        let script = try Data(contentsOf: source.appendingPathComponent(current.manifest.entry))
+        guard try PluginManifest.decode(manifest) == current.manifest,
+              PluginManifest.fileHash(script) == current.fileHashes[current.manifest.entry] else {
+            throw PluginError.integrity("已安装的插件文件与记录不符，无法备份")
+        }
+        let destination = directory(current.id)
+        let fm = FileManager.default
+        let temp = source.appendingPathComponent(".rollback-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: temp) }
+        try manifest.write(to: temp.appendingPathComponent("manifest.json"))
+        try script.write(to: temp.appendingPathComponent(current.manifest.entry), options: .completeFileProtectionUntilFirstUserAuthentication)
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: temp)
+        } else {
+            try fm.moveItem(at: temp, to: destination)
+        }
+        return PluginManifest.fileHash(manifest + script)
+    }
+
+    static func load(_ current: InstalledPlugin) throws -> (PluginManifest, Data) {
+        guard let hash = current.rollbackHash else { throw PluginError.install("没有可回退的版本") }
+        let dir = directory(current.id)
+        let data = try Data(contentsOf: dir.appendingPathComponent("manifest.json"))
+        let manifest = try PluginManifest.decode(data)
+        guard manifest.id == current.id, manifest.problems().isEmpty else {
+            throw PluginError.integrity("回退清单无效")
+        }
+        let script = try Data(contentsOf: dir.appendingPathComponent(manifest.entry))
+        guard PluginManifest.fileHash(data + script) == hash else { throw PluginError.integrity("回退文件已被修改") }
+        return (manifest, script)
+    }
 }
 
 @MainActor
@@ -126,14 +176,28 @@ final class PluginStore: ObservableObject {
     static let subsKey = "stv.plugins.subscriptions"
     static let autoRefreshSubsKey = "stv.plugins.autoRefreshSubs"
     static let lastAutoRefreshSubsKey = "stv.plugins.lastAutoRefreshSubsAt"
-    private static let autoRefreshInterval: TimeInterval = 6 * 3600
+    private static let intervalKey = "stv.plugins.autoRefreshMinutes"
+    private static let safeUpdatesKey = "stv.plugins.autoApplySafeUpdates"
+    private static let eventsKey = "stv.plugins.lastSubscriptionEvents.v1"
+    private static let intervals = [15, 60, 360]
     private var autoRefreshInFlight = false
+    @Published private(set) var lastSubscriptionEvents: [SubscriptionChangeEvent] = []
+    @Published var autoRefreshIntervalMinutes: Int = 60 {
+        didSet {
+            if !Self.intervals.contains(autoRefreshIntervalMinutes) { autoRefreshIntervalMinutes = 60 }
+            d.set(autoRefreshIntervalMinutes, forKey: Self.intervalKey)
+        }
+    }
+    @Published var autoApplySafePluginUpdates: Bool = true {
+        didSet { d.set(autoApplySafePluginUpdates, forKey: Self.safeUpdatesKey) }
+    }
 
     @Published var autoRefreshSubscriptions: Bool = true {
         didSet { d.set(autoRefreshSubscriptions, forKey: Self.autoRefreshSubsKey) }
     }
 
     private init() {
+        loadSubscriptionPreferences()
         if d.object(forKey: Self.autoRefreshSubsKey) != nil {
             autoRefreshSubscriptions = d.bool(forKey: Self.autoRefreshSubsKey)
         }
@@ -159,6 +223,7 @@ final class PluginStore: ObservableObject {
 
     func reloadFromDisk() {
         PluginRuntime.unloadAll()
+        loadSubscriptionPreferences()
         if let data = try? Data(contentsOf: indexURL),
            let list = try? JSONDecoder().decode([InstalledPlugin].self, from: data) {
             plugins = list
@@ -171,6 +236,14 @@ final class PluginStore: ObservableObject {
     }
 
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
+
+    private func loadSubscriptionPreferences() {
+        let interval = d.integer(forKey: Self.intervalKey)
+        autoRefreshIntervalMinutes = Self.intervals.contains(interval) ? interval : 60
+        autoApplySafePluginUpdates = d.object(forKey: Self.safeUpdatesKey) as? Bool ?? true
+        let events = d.data(forKey: Self.eventsKey).flatMap { try? JSONDecoder().decode([SubscriptionChangeEvent].self, from: $0) }
+        lastSubscriptionEvents = Array((events ?? []).prefix(50))
+    }
 
     /// Installed plugins the current gate lets the user see (adult ones only after the 片源管理 lock is open).
     /// Non-adult plugins always sort before adult plugins while preserving install order within each tier.
@@ -186,10 +259,12 @@ final class PluginStore: ObservableObject {
     // MARK: Install / update
 
     func commit(_ p: PendingInstall) throws {
-        let dir = PluginPaths.dir(p.manifest.id)
-        try Data(p.source.utf8).write(to: dir.appendingPathComponent(p.manifest.entry), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        try JSONEncoder().encode(p.manifest).write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
-        var rec = p.existing ?? InstalledPlugin(manifest: p.manifest, fileHashes: [:], origin: p.origin)
+        let current = plugin(p.manifest.id)
+        guard current?.manifest == p.existing?.manifest, current?.fileHashes == p.existing?.fileHashes else {
+            throw PluginError.install("安装状态已变化，请重新检查更新")
+        }
+        var rec = current ?? InstalledPlugin(manifest: p.manifest, fileHashes: [:], origin: p.origin)
+        if let current { rec.rollbackHash = try PluginRollbackStore.archive(current) }
         rec.manifest = p.manifest
         rec.fileHashes = [p.manifest.entry: p.fileHash]
         rec.publicKey = p.signedBy ?? rec.publicKey
@@ -203,14 +278,70 @@ final class PluginStore: ObservableObject {
         // Settings removed from the manifest are dropped.
         let keys = Set((p.manifest.settings ?? []).map(\.key))
         rec.settings = rec.settings.filter { keys.contains($0.key) }
-        plugins.removeAll { $0.id == rec.id }
-        plugins.append(rec)
-        save()
+        try writePlugin(rec, script: Data(p.source.utf8))
+        PluginLog.add(rec.id, p.existing == nil ? "安装 \(p.manifest.version)（来源 \(p.origin)）" : "更新到 \(p.manifest.version)")
+    }
+
+    /// Fast metadata check safe to call during SwiftUI rendering; full integrity verification runs in `rollbackPlugin(_:)`.
+    func hasRollbackSnapshot(_ id: String) -> Bool {
+        plugin(id)?.rollbackHash != nil
+    }
+
+    func canRollback(_ id: String) -> Bool {
+        guard let rec = plugin(id), rec.rollbackHash != nil else { return false }
+        return (try? PluginRollbackStore.load(rec)) != nil
+    }
+
+    func rollbackPlugin(_ id: String) throws {
+        guard var rec = plugin(id) else { throw PluginError.install("插件未安装") }
+        let (manifest, script) = try PluginRollbackStore.load(rec)
+        let fromVersion = rec.manifest.version
+        rec.manifest = manifest
+        rec.fileHashes = [manifest.entry: PluginManifest.fileHash(script)]
+        rec.publicKey = manifest.integrity?.signature?.publicKey
+        rec.rollbackHash = nil
+        rec.exported = nil
+        rec.cachedCategories = []
+        rec.failures = 0
+        rec.disabledReason = nil
+        rec.updatedAt = Date()
+        let keys = Set((manifest.settings ?? []).map(\.key))
+        rec.settings = rec.settings.filter { keys.contains($0.key) }
+        try writePlugin(rec, script: script)
+        try? FileManager.default.removeItem(at: PluginRollbackStore.directory(id))
+        PluginLog.add(id, "已从 \(fromVersion) 回退到 \(manifest.version)")
+    }
+
+    /// Publish only once both files and the index have been committed.
+    private func writePlugin(_ rec: InstalledPlugin, script: Data) throws {
+        let dir = PluginPaths.dir(rec.id)
+        let manifestURL = dir.appendingPathComponent("manifest.json")
+        let entryURL = dir.appendingPathComponent(rec.manifest.entry)
+        let oldEntry = plugin(rec.id)?.manifest.entry
+        let oldScript = oldEntry == rec.manifest.entry ? try Data(contentsOf: entryURL) : nil
+        let oldManifest = oldEntry != nil ? try Data(contentsOf: manifestURL) : nil
+        let next = plugins.filter { $0.id != rec.id } + [rec]
+        let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        try script.write(to: entryURL, options: options)
+        do {
+            try JSONEncoder().encode(rec.manifest).write(to: manifestURL, options: .atomic)
+            try JSONEncoder().encode(next).write(to: indexURL, options: .atomic)
+        } catch {
+            if let oldScript { try? oldScript.write(to: entryURL, options: options) }
+            else { try? FileManager.default.removeItem(at: entryURL) }
+            if let oldManifest { try? oldManifest.write(to: manifestURL, options: .atomic) }
+            else { try? FileManager.default.removeItem(at: manifestURL) }
+            throw error
+        }
+        if let oldEntry, oldEntry != rec.manifest.entry {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(oldEntry))
+        }
+        plugins = next
+        publish()
         PluginRuntime.unload(rec.id)
         BoardCache.shared.invalidate(pluginID: rec.id)
         Catalog.invalidate(pluginID: rec.id)
         ActorRankStore.shared.invalidate()
-        PluginLog.add(rec.id, p.existing == nil ? "安装 \(p.manifest.version)（来源 \(p.origin)）" : "更新到 \(p.manifest.version)")
     }
 
     func uninstall(_ id: String) {
@@ -438,68 +569,183 @@ final class PluginStore: ObservableObject {
 
     // MARK: Subscriptions
 
+    private var refreshingURLs: Set<String> = []
+    /// Tracks plugin IDs with failed transient auto-upgrade downloads so subsequent 304 refreshes still retry them.
+    private var pendingSafeUpdates: [String: Set<String>] = [:]
+
     func addSubscription(_ url: String) async throws {
         let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard URL(string: u)?.scheme == "https" || URL(string: u)?.scheme == "http" else { throw PluginError.install("订阅地址必须是 http(s) 链接") }
-        var sub = PluginSubscription(url: u)
-        try await refresh(&sub)
+        let (sub, _) = try await Self.fetch(PluginSubscription(url: u))
         subscriptions.removeAll { $0.url == u }
         subscriptions.append(sub)
         saveSubs()
     }
 
     func refreshSubscriptions() async {
-        let current = subscriptions
-        guard !current.isEmpty else { return }
-        var results: [String: PluginSubscription] = [:]
-        await withTaskGroup(of: PluginSubscription.self) { tg in
-            var iter = current.makeIterator()
-            func enqueueNext() -> Bool {
-                guard var s = iter.next() else { return false }
-                tg.addTask {
-                    do {
-                        let data = try await PluginInstaller.download(s.url, limit: 1 << 20)
-                        try PluginInstaller.applySubscription(data, to: &s)
-                    } catch {
-                        s.error = error.localizedDescription
-                    }
-                    return s
-                }
-                return true
-            }
-            for _ in 0..<6 { if !enqueueNext() { break } }
-            for await updated in tg {
-                results[updated.url] = updated
-                _ = enqueueNext()
+        let urls = subscriptions.map(\.url)
+        guard !urls.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for (index, url) in urls.enumerated() {
+                if index >= 6 { _ = await group.next() }
+                guard !Task.isCancelled else { break }
+                group.addTask { await self.refreshSubscription(url) }
             }
         }
-        for i in subscriptions.indices {
-            if let u = results[subscriptions[i].url] { subscriptions[i] = u }
-        }
-        d.set(Date().timeIntervalSince1970, forKey: Self.lastAutoRefreshSubsKey)
-        saveSubs()
+        if !Task.isCancelled { d.set(Date().timeIntervalSince1970, forKey: Self.lastAutoRefreshSubsKey) }
     }
 
-    /// Silently refreshes all plugin subscriptions on app launch / foreground when auto-refresh is enabled
-    /// and at least `autoRefreshInterval` (6h) has elapsed since the previous refresh.
     func autoRefreshSubscriptionsIfNeeded() async {
         guard autoRefreshSubscriptions, !subscriptions.isEmpty, !autoRefreshInFlight else { return }
         let now = Date().timeIntervalSince1970
         let last = d.double(forKey: Self.lastAutoRefreshSubsKey)
-        if last > 0, now - last < Self.autoRefreshInterval { return }
+        if last > 0, now >= last, now - last < TimeInterval(autoRefreshIntervalMinutes * 60) { return }
         autoRefreshInFlight = true
         defer { autoRefreshInFlight = false }
         await refreshSubscriptions()
     }
 
     func refreshSubscription(_ url: String) async {
-        guard let idx = subscriptions.firstIndex(where: { $0.url == url }) else { return }
-        var s = subscriptions[idx]
-        do { try await refresh(&s) } catch { s.error = error.localizedDescription }
-        if let currentIdx = subscriptions.firstIndex(where: { $0.url == url }) {
-            subscriptions[currentIdx] = s
+        guard let previous = subscriptions.first(where: { $0.url == url }),
+              refreshingURLs.insert(url).inserted else { return }
+        defer { refreshingURLs.remove(url) }
+        do {
+            let (sub, event) = try await Self.fetch(previous)
+            guard !Task.isCancelled, let index = subscriptions.firstIndex(of: previous) else { return }
+            subscriptions[index] = sub
+            if let event {
+                lastSubscriptionEvents.insert(event, at: 0)
+                if lastSubscriptionEvents.count > 50 { lastSubscriptionEvents.removeLast() }
+                if let data = try? JSONEncoder().encode(lastSubscriptionEvents) { d.set(data, forKey: Self.eventsKey) }
+            }
+            saveSubs()
+            if let event, !event.unchanged304 {
+                pendingSafeUpdates[url, default: []].formUnion(event.addedPlugins)
+                pendingSafeUpdates[url, default: []].formUnion(event.updatedPlugins)
+            }
+            if autoApplySafePluginUpdates, let candidates = pendingSafeUpdates[url], !candidates.isEmpty {
+                await applySafeUpdates(sub, changed: candidates)
+            }
+        } catch {
+            guard !Task.isCancelled, let index = subscriptions.firstIndex(of: previous) else { return }
+            subscriptions[index].error = error.localizedDescription
             saveSubs()
         }
+    }
+
+    /// Validate a replacement before advancing validators, so an invalid response can never poison the cache.
+    private nonisolated static func fetch(_ previous: PluginSubscription) async throws -> (PluginSubscription, SubscriptionChangeEvent?) {
+        let result = try await PluginInstaller.downloadConditional(previous.url, limit: 1 << 20,
+                                                                  etag: previous.etag, lastModified: previous.lastModified)
+        var sub = previous
+        var added: [String] = [], updated: [String] = [], removed: [String] = []
+        let changed = !result.notModified && previous.contentSHA256 != result.sha256
+        if changed, let data = result.data {
+            try PluginInstaller.applySubscription(data, to: &sub)
+            sub.contentSHA256 = result.sha256
+            // A duplicate identifier in a remote list must never trap Dictionary(uniqueKeysWithValues:).
+            let old = Dictionary(previous.plugins.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let new = Dictionary(sub.plugins.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            added = new.keys.filter { old[$0] == nil }.sorted()
+            removed = old.keys.filter { new[$0] == nil }.sorted()
+            updated = new.keys.filter { old[$0] != nil && old[$0] != new[$0] }.sorted()
+        } else if result.notModified && previous.fetchedAt == nil {
+            throw PluginError.install("服务器返回 304，但本地没有订阅缓存")
+        }
+        sub.etag = result.etag
+        sub.lastModified = result.lastModified
+        sub.lastLatencyMs = result.latencyMs
+        sub.fetchedAt = Date()
+        sub.error = nil
+        let event = SubscriptionChangeEvent(id: UUID(), subscriptionName: sub.name, url: sub.url,
+                                            addedPlugins: added, updatedPlugins: updated, removedPlugins: removed,
+                                            unchanged304: result.notModified, occurredAt: Date())
+        sub.lastDiffSummary = event.summaryText
+        return (sub, changed || result.notModified ? event : nil)
+    }
+
+    private static func isMinorOrPatchUpgrade(from currentVersion: String, to nextVersion: String) -> Bool {
+        guard PluginManifest.compare(nextVersion, currentVersion) > 0,
+              let cur = PluginManifest.semver(currentVersion, loose: true),
+              let next = PluginManifest.semver(nextVersion, loose: true),
+              let curMajor = cur.first, let nextMajor = next.first else { return false }
+        return curMajor == nextMajor
+    }
+
+    private func applySafeUpdates(_ sub: PluginSubscription, changed: Set<String>) async {
+        var remaining = changed
+        for entry in sub.plugins where remaining.remove(entry.id) != nil {
+            guard !Task.isCancelled, autoApplySafePluginUpdates else { return }
+            guard let installed = plugin(entry.id) else {
+                pendingSafeUpdates[sub.url]?.remove(entry.id)
+                continue
+            }
+            if let version = entry.version, !Self.isMinorOrPatchUpgrade(from: installed.manifest.version, to: version) {
+                pendingSafeUpdates[sub.url]?.remove(entry.id)
+                continue
+            }
+            // An unrelated subscription must not take over an unsigned plugin by reusing its ID.
+            guard installed.origin == "订阅：" + sub.url || installed.origin == sub.url ||
+                  installed.origin == entry.manifest || installed.manifest.update?.url == entry.manifest ||
+                  installed.publicKey != nil else {
+                pendingSafeUpdates[sub.url]?.remove(entry.id)
+                continue
+            }
+            do {
+                let pending = try await PluginInstaller.prepare(manifestURL: entry.manifest, origin: installed.origin)
+                guard !Task.isCancelled, autoApplySafePluginUpdates, subscriptions.contains(sub),
+                      pending.manifest.id == entry.id, pending.existing != nil,
+                      let current = plugin(entry.id), current.updatedAt == installed.updatedAt else {
+                    continue
+                }
+                guard Self.isMinorOrPatchUpgrade(from: current.manifest.version, to: pending.manifest.version),
+                      current.publicKey == nil || pending.signedBy == current.publicKey,
+                      pending.diff?.needsConsent == false,
+                      !PermissionDiff(old: current.manifest, new: pending.manifest).needsConsent else {
+                    pendingSafeUpdates[sub.url]?.remove(entry.id)
+                    continue
+                }
+                try commit(pending)
+                pendingSafeUpdates[sub.url]?.remove(entry.id)
+            } catch {
+                // Keep entry in `pendingSafeUpdates` so a transient download failure retries on the next refresh (even 304).
+                if !Task.isCancelled { PluginLog.add(entry.id, "自动更新失败：\(error.localizedDescription)") }
+            }
+        }
+        // Drop any pending IDs no longer present in the subscription list.
+        if !remaining.isEmpty {
+            pendingSafeUpdates[sub.url]?.subtract(remaining)
+        }
+        if pendingSafeUpdates[sub.url]?.isEmpty == true {
+            pendingSafeUpdates.removeValue(forKey: sub.url)
+        }
+    }
+
+    func probeAllSourcesHealth() async -> [String: Int] {
+        let targets: [(String, String)] = plugins.compactMap { plugin in
+            guard plugin.enabled else { return nil }
+            let domains = plugin.manifest.httpDomains.compactMap(DomainRule.init)
+            guard let host = (domains.first { !$0.wildcard } ?? domains.first)?.suffix else { return nil }
+            return (plugin.id, host)
+        }
+        var results: [String: Int] = [:]
+        await withTaskGroup(of: (String, Int).self) { group in
+            for (index, target) in targets.enumerated() {
+                if index >= 6, let (id, ms) = await group.next() { results[id] = ms }
+                guard !Task.isCancelled else { break }
+                group.addTask {
+                    let (id, host) = target
+                    let ms = await PluginInstaller.probeHost(host)
+                    if !Task.isCancelled {
+                        if ms >= 0 { await SourceHealthRegistry.shared.recordSuccess(host: host, latencyMs: Double(ms)) }
+                        else { await SourceHealthRegistry.shared.recordFailure(host: host) }
+                    }
+                    return (id, ms)
+                }
+            }
+            for await (id, ms) in group { results[id] = ms }
+        }
+        return results
     }
 
     func removeFailedSubscriptions() -> Int {
@@ -511,11 +757,6 @@ final class PluginStore: ObservableObject {
     }
 
     func removeSubscription(_ url: String) { subscriptions.removeAll { $0.url == url }; saveSubs() }
-
-    private func refresh(_ sub: inout PluginSubscription) async throws {
-        let data = try await PluginInstaller.download(sub.url, limit: 1 << 20)
-        try PluginInstaller.applySubscription(data, to: &sub)
-    }
 
     private func saveSubs() {
         if let data = try? JSONEncoder().encode(subscriptions) { d.set(data, forKey: Self.subsKey) }
@@ -594,12 +835,45 @@ enum PluginInstaller {
         return URLSession(configuration: c, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
+    /// Probe only the declared public host. The installer session never follows redirects implicitly.
+    fileprivate static func probeHost(_ host: String) async -> Int {
+        let start = ProcessInfo.processInfo.systemUptime
+        guard !Task.isCancelled, let url = try? checkedDownloadURL("https://\(host)/"),
+              !NetGuard.isIPLiteral(host), !NetGuard.resolvesToBlocked(host) else { return -1 }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        request.httpMethod = "HEAD"
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<500).contains(http.statusCode) else { return -1 }
+            return Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        } catch { return -1 }
+    }
+
+    struct ConditionalDownloadResult: Sendable {
+        let notModified: Bool
+        let data: Data?
+        let etag: String?
+        let lastModified: String?
+        let sha256: String?
+        let latencyMs: Int
+    }
+
     static func download(_ url: String, limit: Int) async throws -> Data {
+        let result = try await downloadConditional(url, limit: limit, etag: nil, lastModified: nil)
+        guard let data = result.data else { throw PluginError.install("下载未返回文件") }
+        return data
+    }
+
+    static func downloadConditional(_ url: String, limit: Int, etag: String?, lastModified: String?) async throws -> ConditionalDownloadResult {
+        let start = ProcessInfo.processInfo.systemUptime
         var next=url
         for hop in 0...5 {
+            try Task.checkCancellation()
             let u=try checkedDownloadURL(next)
             var req=URLRequest(url:u)
             req.setValue("STV/\(AppInfo.version) plugin-installer",forHTTPHeaderField:"User-Agent")
+            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            req.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
             let data:Data;let response:HTTPURLResponse
             #if DEBUG
             let fixture=PluginFixtures.responder?(req)
@@ -621,9 +895,18 @@ enum PluginInstaller {
                 guard hop<5,let target=URL(string:location,relativeTo:u)?.absoluteURL else { throw PluginError.install("插件跳转过多或地址无效") }
                 next=target.absoluteString;continue
             }
+            let latency = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            let tag = response.value(forHTTPHeaderField: "ETag")
+            let modified = response.value(forHTTPHeaderField: "Last-Modified")
+            if response.statusCode == 304 {
+                return ConditionalDownloadResult(notModified: true, data: nil, etag: tag ?? etag,
+                                                 lastModified: modified ?? lastModified, sha256: nil, latencyMs: latency)
+            }
             guard (200..<300).contains(response.statusCode) else { throw PluginError.install("下载失败 HTTP \(response.statusCode)：\(u.host ?? "")") }
             guard data.count<=limit else { throw PluginError.install("文件太大（>\(limit/1024)KB）") }
-            return data
+            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            return ConditionalDownloadResult(notModified: false, data: data, etag: tag, lastModified: modified,
+                                             sha256: hash, latencyMs: latency)
         }
         throw PluginError.install("插件跳转过多")
     }
@@ -705,6 +988,24 @@ enum PluginInstaller {
         let hash = PluginManifest.fileHash(source)
         let existing = PluginStore.snapshot(m.id)
         let signer: String? = m.integrity?.signature?.publicKey
+        if let files = m.integrity?.files, files[m.entry] != hash {
+            throw PluginError.integrity("入口脚本哈希不匹配")
+        }
+        if let expected = m.integrity?.hash, expected != hash {
+            throw PluginError.integrity("入口脚本哈希不匹配")
+        }
+        if let pinned = existing?.publicKey, pinned != signer {
+            throw PluginError.integrity("更新签名与安装时的作者密钥不符")
+        }
+        if let signature = m.integrity?.signature {
+            let payload = PluginManifest.signingPayload(id: m.id, version: m.version, fileHashes: [m.entry: hash])
+            guard let bytes = Data(base64Encoded: signature.publicKey),
+                  let key = try? Curve25519.Signing.PublicKey(rawRepresentation: bytes),
+                  let value = Data(base64Encoded: signature.value),
+                  key.isValidSignature(value, for: payload) else {
+                throw PluginError.integrity("插件签名无效")
+            }
+        }
         if let e = existing, PluginManifest.compare(m.version, e.manifest.version) < 0 {
             throw PluginError.install("版本 \(m.version) 比已安装的 \(e.manifest.version) 旧")
         }
@@ -728,17 +1029,34 @@ enum PluginInstaller {
         for key in ["plugins", "cms"] where o[key] != nil && !(o[key] is [Any]) {
             throw PluginError.install("订阅字段 \(key) 必须是数组")
         }
-        sub.name = o["name"] as? String ?? URL(string: sub.url)?.host ?? "订阅"
-        let entries = (o["plugins"] as? [[String: Any]] ?? []).compactMap { e -> PluginSubscription.Entry? in
-            guard let id = e["id"] as? String, let m = e["manifest"] as? String, let base = URL(string: sub.url),
-                  let abs = URL(string: m, relativeTo: base)?.absoluteString else { return nil }
-            return .init(id: id, name: e["name"] as? String ?? id, manifest: abs, type: e["type"] as? String, adult: e["adult"] as? Bool,
-                         version: e["version"] as? String, description: e["description"] as? String)
+        guard let base = URL(string: sub.url) else {
+            throw PluginError.install("订阅地址无效")
         }
-        let cms = (o["cms"] as? [[String: Any]] ?? []).compactMap { e -> PluginSubscription.CMSEntry? in
-            guard let api = e["api"] as? String, URL(string: api)?.host != nil else { return nil }
-            return .init(name: e["name"] as? String ?? (URL(string: api)?.host ?? api), api: api, adult: e["adult"] as? Bool)
+        var entries: [PluginSubscription.Entry] = []
+        if let rawPlugins = o["plugins"] as? [Any] {
+            for raw in rawPlugins {
+                guard let e = raw as? [String: Any],
+                      let id = (e["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+                      let m = (e["manifest"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty,
+                      let abs = URL(string: m, relativeTo: base)?.absoluteString else {
+                    throw PluginError.install("订阅中的 plugins 条目格式无效")
+                }
+                entries.append(.init(id: id, name: e["name"] as? String ?? id, manifest: abs, type: e["type"] as? String, adult: e["adult"] as? Bool,
+                                     version: e["version"] as? String, description: e["description"] as? String))
+            }
         }
+        var cms: [PluginSubscription.CMSEntry] = []
+        if let rawCMS = o["cms"] as? [Any] {
+            for raw in rawCMS {
+                guard let e = raw as? [String: Any],
+                      let api = (e["api"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !api.isEmpty,
+                      let host = URL(string: api)?.host, !host.isEmpty else {
+                    throw PluginError.install("订阅中的 cms 条目格式无效")
+                }
+                cms.append(.init(name: e["name"] as? String ?? host, api: api, adult: e["adult"] as? Bool))
+            }
+        }
+        sub.name = o["name"] as? String ?? base.host ?? "订阅"
         sub.plugins = entries
         sub.cms = cms
         sub.fetchedAt = Date()

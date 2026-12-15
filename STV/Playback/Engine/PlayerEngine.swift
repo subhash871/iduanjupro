@@ -145,6 +145,10 @@ enum PlayerEngineSettings {
         memoryLock.unlock()
     }
 
+    static func shouldPreferMPVForSuperResolution(_ config: VideoSRConfig) -> Bool {
+        config.preset.requiresMPV
+    }
+
     /// Cores to try for this media, in order (never empty).
     /// Locked modes (`.avplayer` / `.mpv`) strictly stay on the chosen core and never cross-switch.
     static func order(
@@ -229,6 +233,11 @@ struct MediaTrack: Identifiable, Hashable, Sendable {
     var maxRate: Double { get }
     var fill: Bool { get set }
 
+    func applySuperResolution(_ config: VideoSRConfig)
+    func updateSplitComparePosition(_ position: Double)
+    var onSRStatsChange: ((VideoSRRuntimeStats) -> Void)? { get set }
+    var superResolutionStats: VideoSRRuntimeStats { get }
+
     var audioTracks: [MediaTrack] { get }
     var selectedAudio: Int? { get }
     var subtitleTracks: [MediaTrack] { get }
@@ -257,5 +266,9 @@ extension PlayerEngine {
     var isVideoSurfaceHealthy: Bool { true }
     var isSeeking: Bool { false }
     func recoverVideoSurface() {}
+    func applySuperResolution(_ config: VideoSRConfig) {}
+    func updateSplitComparePosition(_ position: Double) {}
+    var onSRStatsChange: ((VideoSRRuntimeStats) -> Void)? { get { nil } set {} }
+    var superResolutionStats: VideoSRRuntimeStats { VideoSRRuntimeStats() }
     func setBackgroundAudioOnly(_ enabled: Bool) {}
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UserNotifications
 
 /// Single authoritative owner for root-level status bar visibility (`prefersStatusBarHidden`)
 /// and icon style (`preferredStatusBarStyle`).
@@ -325,7 +326,7 @@ enum OrientationPolicy {
 
 /// Portrait by default on compact iPhones; unlock rotation on iPad, unfolded foldables (e.g. iPhone Duo),
 /// and while a landscape video player is on screen.
-final class OrientationGate: NSObject, UIApplicationDelegate {
+final class OrientationGate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     private static var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
     static var mask: UIInterfaceOrientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
     private static var pendingBounds: CGRect?
@@ -370,6 +371,39 @@ final class OrientationGate: NSObject, UIApplicationDelegate {
     }
 
     static var currentMask: UIInterfaceOrientationMask { resolvedMask() }
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        MainActor.assumeIsolated {
+            RealtimeSubscriptionEngine.shared.registerBackgroundTask()
+        }
+        return true
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let userInfo = response.notification.request.content.userInfo
+        let seriesID = userInfo["seriesID"] as? String
+        let resumeIndex = userInfo["resumeIndex"] as? Int
+        await MainActor.run {
+            var payload: [AnyHashable: Any] = [:]
+            if let seriesID { payload["seriesID"] = seriesID }
+            if let resumeIndex { payload["resumeIndex"] = resumeIndex }
+            RealtimeSubscriptionEngine.shared.handleNotificationResponse(userInfo: payload)
+        }
+    }
 
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         Self.resolvedMask(for: window)

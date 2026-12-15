@@ -189,6 +189,24 @@ struct PlayerScreen: View {
                     if !inPiP, controlsVisible && !locked && !previewDanmaku {
                         gradients(full)
                     }
+                    if !inPiP && !locked && co.srConfig.preset != .off && co.srConfig.splitCompareEnabled && co.srStats.supportsSplitCompare {
+                        let activePresetLabel = co.srStats.activePreset != .off
+                            ? co.srStats.activePreset.shortLabel
+                            : co.srConfig.preset.shortLabel
+                        VideoSplitCompareOverlay(
+                            splitPosition: co.srConfig.splitPosition,
+                            presetLabel: activePresetLabel,
+                            statsSummary: co.srStats.statusSummary,
+                            topInset: landscape ? 16 : ins.top,
+                            onDragPosition: { co.setSplitComparePosition($0) },
+                            onClose: {
+                                var next = co.srConfig
+                                next.splitCompareEnabled = false
+                                co.updateSuperResolution(next)
+                            }
+                        )
+                        .frame(width: full.width, height: full.height)
+                    }
                     if panel != nil {
                         Color.black.opacity(previewDanmaku ? 0.001 : 0.32).frame(width: full.width, height: full.height)
                             .contentShape(Rectangle()).onTapGesture { closePanel() }
@@ -784,6 +802,12 @@ struct PlayerScreen: View {
             if showTech {
                 PlayerTechStrip(telemetry: co.telemetry).padding(.top, 14).opacity(dim).modifier(ChromeFade(on: chrome))
             }
+            if co.srConfig.preset != .off && chrome {
+                VideoSRBadgePill(stats: co.srStats, preset: co.srConfig.preset) { toggle(.superRes) }
+                    .padding(.top, showTech ? 8 : 12)
+                    .opacity(dim)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            }
             Spacer(minLength: 0)
             if let i = co.current, co.episodes.indices.contains(i) {
                 let e = co.episodes[i]
@@ -1009,9 +1033,10 @@ struct PlayerScreen: View {
                         .buttonStyle(PressScale())
                         .accessibilityLabel(co.paused ? "播放" : "暂停")
                         .accessibilityIdentifier("player.playPause")
-                        if co.channelList { PlayerLiveBadge(replay: co.replay != nil) } else { skipIntroButton }
-                        Spacer(minLength: 8)
+                        if co.channelList { PlayerLiveBadge(replay: co.replay != nil).layoutPriority(1) }
+                        else { skipIntroButton.layoutPriority(1) }
                         PlayerActionChips(actions: actions(i))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     .opacity(dim).modifier(ChromeFade(on: chrome))
                 }
@@ -1062,6 +1087,9 @@ struct PlayerScreen: View {
                 qualityLabel: co.lines.count > 1 ? "线路 · \(lineName.isEmpty ? "默认" : lineName)" : (qualityTag.map { "画质 · \($0)" } ?? "画质与线路"),
                 onOpenQuality: { withAnimation(DS.panel) { panel = .quality }; flashChrome() },
                 onOpenAudio: { withAnimation(DS.panel) { panel = .audio }; flashChrome() },
+                superResLabel: co.srConfig.preset == .off ? "原画" : co.srConfig.preset.shortLabel,
+                superResActive: co.srConfig.preset != .off,
+                onOpenSuperRes: { withAnimation(DS.panel) { panel = .superRes }; flashChrome() },
                 onClose: { closePanel() },
                 onOpenDanmaku: { withAnimation(DS.panel) { panel = .danmaku }; flashChrome() },
                 onFillScreen: { fill in
@@ -1228,6 +1256,9 @@ struct PlayerScreen: View {
                          value: co.playbackRate == 1 ? "1.0×" : rate, active: panel == .rates, accent: co.playbackRate != 1) { toggle(.rates) },
             PlayerAction(id: "player.quality", a11y: "画质与播放源", symbol: "sparkles.tv", title: co.lines.count > 1 ? "线路" : "画质",
                          value: qualityTag, active: panel == .quality) { toggle(.quality) },
+            PlayerAction(id: "player.superRes", a11y: "实时超分", symbol: "wand.and.stars", title: "超分",
+                         value: co.srConfig.preset == .off ? nil : co.srConfig.preset.shortLabel,
+                         active: panel == .superRes, accent: co.srConfig.preset != .off) { toggle(.superRes) },
             PlayerAction(id: "player.danmaku", a11y: danmaku.enabled ? "关闭弹幕" : "开启弹幕", symbol: "text.bubble", title: "弹幕",
                          value: dmOK ? (danmaku.enabled ? "开" : "关") : nil, accent: dmOK && danmaku.enabled, dimmed: !dmOK) {
                 guard dmOK else { showOSD("当前片源不支持弹幕"); return }
@@ -1251,7 +1282,29 @@ struct PlayerScreen: View {
     // MARK: Popovers
 
     /// Panels that scroll fill the height they are given; the others hug their content.
-    private func scrolls(_ p: PlayerPanel) -> Bool { p == .episodes || p == .danmaku || p == .more || p == .guide }
+    private func scrolls(_ p: PlayerPanel) -> Bool { p == .episodes || p == .danmaku || p == .superRes || p == .more || p == .guide }
+
+    /// Dedicated swipe-down handle for scrollable popovers so scrolling never fights panel dismissal.
+    private var panelGrabber: some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(Color.white.opacity(0.30))
+                .frame(width: 36, height: 4)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { v in
+                    if v.translation.height > 44, v.translation.height > abs(v.translation.width) * 1.4 {
+                        closePanel()
+                    }
+                }
+        )
+        .accessibilityHidden(true)
+    }
 
     @ViewBuilder private func popover(_ p: PlayerPanel, full: CGSize, ins: EdgeInsets) -> some View {
         let tall = co.channelList && (p == .episodes || p == .guide)
@@ -1259,6 +1312,7 @@ struct PlayerScreen: View {
             switch p {
             case .episodes, .guide: return landscape ? (tall ? 340 : 380) : full.width - 24
             case .danmaku, .more: return landscape ? 356 : min(500, full.width - 24)
+            case .superRes: return landscape ? 360 : min(500, full.width - 24)
             case .rates: return landscape ? 340 : full.width - 24
             default: return landscape ? 290 : full.width - 24
             }
@@ -1266,34 +1320,53 @@ struct PlayerScreen: View {
         let maxH: CGFloat = {
             if tall { return landscape ? full.height - 28 : full.height * 0.62 }
             if p == .danmaku { return landscape ? full.height * 0.86 : full.height * 0.48 }
+            if p == .superRes { return landscape ? full.height * 0.86 : min(540, full.height * 0.72) }
             if p == .more { return landscape ? full.height * 0.84 : min(520, full.height * 0.72) }
             return landscape ? (p == .episodes ? min(300, full.height - 60) : full.height - 44 - 110)
                              : min(p == .episodes ? 392 : 440, full.height * 0.52)
         }()
-        let body = popoverContent(p)
-            .frame(width: width)
-            .frame(maxHeight: maxH, alignment: .top)
-            .fixedSize(horizontal: false, vertical: !scrolls(p))
-            .playerPanel(landscape ? 26 : 30)
-            .gesture(DragGesture(minimumDistance: 24).onEnded { v in if v.translation.height > 60 { closePanel() } })
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("player.popover.\(p.rawValue)")
-            .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: landscape ? .trailing : .bottom)))
+        let hasInternalScroll = scrolls(p) || p == .quality
+        let baseBody = VStack(spacing: 0) {
+            if hasInternalScroll {
+                panelGrabber
+            }
+            popoverContent(p)
+        }
+        .frame(width: width)
+        .frame(maxHeight: maxH, alignment: .top)
+        .fixedSize(horizontal: false, vertical: !scrolls(p))
+        .playerPanel(landscape ? 26 : 30)
+        let body = Group {
+            if hasInternalScroll {
+                baseBody
+            } else {
+                baseBody.simultaneousGesture(
+                    DragGesture(minimumDistance: 24).onEnded { v in
+                        if v.translation.height > 60, v.translation.height > abs(v.translation.width) * 1.5 {
+                            closePanel()
+                        }
+                    }
+                )
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("player.popover.\(p.rawValue)")
+        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: landscape ? .trailing : .bottom)))
         if landscape {
             VStack {
-                if p == .danmaku || p == .more || tall { Spacer(minLength: 0) }
+                if p == .danmaku || p == .superRes || p == .more || tall { Spacer(minLength: 0) }
                 HStack { Spacer(); body }
                 Spacer(minLength: 0)
             }
             .padding(.top, (scrolls(p)) ? 14 : 44)
-            .padding(.bottom, (p == .danmaku || p == .more || tall) ? 14 : 0)
-            .padding(.trailing, (p == .danmaku || p == .more || tall) ? max(16, ins.trailing) : 48)
+            .padding(.bottom, (p == .danmaku || p == .superRes || p == .more || tall) ? 14 : 0)
+            .padding(.trailing, (p == .danmaku || p == .superRes || p == .more || tall) ? max(16, ins.trailing) : 48)
             .frame(width: full.width, height: full.height)
         } else {
             VStack {
                 Spacer()
                 HStack {
-                    if p == .danmaku || p == .more { Spacer(minLength: 0) }
+                    if p == .danmaku || p == .superRes || p == .more { Spacer(minLength: 0) }
                     body
                     Spacer(minLength: 0)
                 }
@@ -1364,6 +1437,34 @@ struct PlayerScreen: View {
                     available: danmakuAvailable,
                     onDismiss: { closePanel() },
                     onReset: { showOSD("弹幕设置已重置") }
+                )
+            }
+            .scrollIndicators(.hidden)
+        case .superRes:
+            ScrollView {
+                VideoSuperResPopover(
+                    config: co.srConfig,
+                    stats: co.srStats,
+                    engineKind: co.engineKind,
+                    isLockedAVPlayer: PlayerEngineSettings.preferred == .avplayer,
+                    onChange: { next in
+                        co.updateSuperResolution(next)
+                        flashChrome()
+                    },
+                    onToggleSplit: { on in
+                        if on && (co.srConfig.preset == .off || !co.srStats.supportsSplitCompare) {
+                            showOSD("当前片源/模式暂不支持分屏对比")
+                            return
+                        }
+                        var next = co.srConfig
+                        next.splitCompareEnabled = on
+                        co.updateSuperResolution(next)
+                        if on {
+                            closePanel()
+                            showOSD("拖动中线对比原画与超分")
+                        }
+                    },
+                    onClose: { closePanel() }
                 )
             }
             .scrollIndicators(.hidden)

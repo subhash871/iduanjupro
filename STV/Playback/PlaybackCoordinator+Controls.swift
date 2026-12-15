@@ -80,6 +80,65 @@ extension PlaybackCoordinator {
         engine.muted = on
     }
 
+    func bindSRStats(_ target: PlayerEngine) {
+        target.onSRStatsChange = { [weak self, weak target] stats in
+            guard let self, let target, self.engine === target, self.srStats != stats else { return }
+            self.srStats = stats
+            self.showSRHandoffNoticeIfReady()
+        }
+    }
+
+    func showSRHandoffNoticeIfReady() {
+        guard pendingSRNotice == activation, engine.kind == .mpv, srConfig.preset.requiresMPV,
+              engine.superResolutionStats.isActiveOnCurrentFrame else { return }
+        pendingSRNotice = nil
+        notice = "已切至 MPV 开启实时超分"
+    }
+
+    private func persistSRConfig(debounced: Bool) {
+        srSaveTask?.cancel()
+        srSaveTask = nil
+        guard debounced else {
+            VideoSRSettings.shared.config = srConfig
+            return
+        }
+        srSaveTask = Task { [srConfig] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            VideoSRSettings.shared.config = srConfig
+        }
+    }
+
+    func updateSuperResolution(_ next: VideoSRConfig) {
+        guard srConfig != next else { return }
+        var slidersOnly = srConfig
+        slidersOnly.splitPosition = next.splitPosition
+        slidersOnly.sharpenStrength = next.sharpenStrength
+        srConfig = next
+        if next.preset == .off { pendingSRNotice = nil }
+        persistSRConfig(debounced: slidersOnly == next)
+        if suppliedEngine == nil, engine.kind == .avplayer, !PlayerEngineSettings.isLocked(),
+           !pipActive, !continuePiP, !backgrounded, next.preset.requiresMPV,
+           let i = current, readyIndex == i, let src = openedSource ?? prepared[i],
+           !(attempts[i]?.engines.contains(.mpv) ?? false), mpv?.supports(src) == true {
+            let pos = max(0, seekHold?.target ?? engine.currentTime)
+            if !isLive { carryPosition = (i, pos) }
+            activate(i, announcingSRHandoff: true)
+            return
+        }
+        engine.applySuperResolution(next)
+        srStats = engine.superResolutionStats
+    }
+
+    func setSplitComparePosition(_ pos: Double) {
+        guard pos.isFinite else { return }
+        let range = VideoSRConfig.splitRange
+        let clamped = min(range.upperBound, max(range.lowerBound, pos))
+        guard srConfig.splitPosition != clamped else { return }
+        srConfig.splitPosition = clamped
+        persistSRConfig(debounced: true)
+        engine.updateSplitComparePosition(clamped)
+    }
+
     /// ±10 s buttons / double tap.
     func seek(by seconds: Double) {
         guard duration > 0 else { return }
@@ -235,7 +294,10 @@ extension PlaybackCoordinator {
             || (!waiting && !stopped && openedContainer == .audio && t > startPosition + 0.15) {
             hasFirstFrame = true
             watchdog?.cancel()
-            if let i = readyIndex { attempts[i]?.engines = [] }
+            if let i = readyIndex {
+                attempts[i]?.engines = []
+                recordFirstFrame(i)
+            }
         }
         // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface
         // lost its compositor or video track, rebuild the surface in-place first, then failover at the same timestamp.
@@ -286,6 +348,8 @@ extension PlaybackCoordinator {
                 let t = await eng.tech(stream: stream)
                 guard let self, self.engine === eng else { return }
                 if t != self.telemetry.tech { self.telemetry.tech = t }
+                let stats = eng.superResolutionStats
+                if stats != self.srStats { self.srStats = stats }
                 if t.resolution != self.resolutionLabel { self.resolutionLabel = t.resolution }
                 if t.hdr != self.nativeHDR {
                     self.nativeHDR = t.hdr

@@ -242,9 +242,16 @@ struct RootTabView: View {
         }
         .onAppear {
             Router.handler = { r in paths[tab].append(r) }
+            if let route = RealtimeSubscriptionEngine.shared.consumePendingNotificationRoute() {
+                Router.push(route)
+            }
             #if DEBUG
             if ProcessInfo.processInfo.environment["STV_TD_OPEN"] == "1" { Router.push(.tdlib) }
             #endif
+        }
+        .onReceive(RealtimeSubscriptionEngine.shared.$pendingNotificationRoute) { pending in
+            guard pending != nil, let route = RealtimeSubscriptionEngine.shared.consumePendingNotificationRoute() else { return }
+            Router.push(route)
         }
         // Cold start: restore a saved TDLib login (no network login, nothing is sent).
         .task { await TDLibService.shared.bootstrap() }

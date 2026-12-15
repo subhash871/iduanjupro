@@ -7,10 +7,13 @@ struct SourcesView: View {
     @ObservedObject private var pluginStore = PluginStore.shared
     @ObservedObject private var cmsStore = CMSStore.shared
     @ObservedObject private var danmaku = DanmakuSettings.shared
+    @ObservedObject private var srSettings = VideoSRSettings.shared
+    @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
     @State private var message: String?
     @State private var showHomeOrder = false
     @State private var showAdultManage = false
     @State private var bufferMB = BufferSettings.megabytes
+    @State private var shortDramaBufferMB = BufferSettings.shortDramaMegabytes
     @State private var cacheBytes: Int64 = 0
     @State private var adStrip = HLSAdFilter.enabled
     @State private var engineKind = PlayerEngineSettings.preferred
@@ -105,58 +108,117 @@ struct SourcesView: View {
 
     private var playback: some View {
         DSSection("播放设置", separatorInset: 58) {
-            VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: "默认播放倍速", icon: "speedometer", subtitle: "打开任意剧集时默认生效，支持播放器内随时微调")
-                SegmentedTabs(
-                    items: Self.rateOptions,
-                    selection: $defaultRate,
-                    label: { String(format: $0.truncatingRemainder(dividingBy: 1) == 0 ? "%.1f×" : "%.2f×", $0) },
-                    idPrefix: "settings.rate"
+            Group {
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(title: "默认播放倍速", icon: "speedometer", subtitle: "打开任意剧集时默认生效，支持播放器内随时微调")
+                    SegmentedTabs(
+                        items: Self.rateOptions,
+                        selection: $defaultRate,
+                        label: { String(format: $0.truncatingRemainder(dividingBy: 1) == 0 ? "%.1f×" : "%.2f×", $0) },
+                        idPrefix: "settings.rate"
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings.rate")
+                    .compatOnChange(of: defaultRate) { v in
+                        UserDefaults.standard.set(v, forKey: "stv.player.rate")
+                    }
+                }
+                .dsRow(vertical: 14)
+                DSToggleRow("自动连播下一集", isOn: Binding(get: { autoNext }, set: {
+                    autoNext = $0
+                    UserDefaults.standard.set($0, forKey: "stv.player.autoNext")
+                }), icon: "play.square.stack", subtitle: "当前集播完自动切至下一集")
+                DSToggleRow("播完连刷推荐", isOn: Binding(get: { autoNextDrama }, set: {
+                    autoNextDrama = $0
+                    UserDefaults.standard.set($0, forKey: "stv.player.autoNextDrama")
+                }), icon: "sparkles.tv", subtitle: "追完最后一集后自动衔接下一部推荐短剧")
+                DSToggleRow("后台播放（熄屏听剧）", isOn: Binding(get: { backgroundPlay }, set: {
+                    backgroundPlay = $0
+                    UserDefaults.standard.set($0, forKey: "stv.player.backgroundPlay")
+                }), icon: "headphones", subtitle: "切到后台或锁屏时保持音频继续播放，不中断连播")
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(title: "短剧极速预加载缓存", icon: "bolt.circle", subtitle: "提前并发预热短剧后续分集首片，切集秒开")
+                    SegmentedTabs(
+                        items: BufferSettings.shortDramaOptions,
+                        selection: $shortDramaBufferMB,
+                        label: { BufferSettings.label($0) },
+                        idPrefix: "settings.shortDramaPrebuffer"
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings.shortDramaPrebuffer")
+                    .compatOnChange(of: shortDramaBufferMB) { v in BufferSettings.shortDramaMegabytes = v }
+                }
+                .dsRow(vertical: 14)
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(title: "长视频预缓冲", icon: "arrow.down.circle", subtitle: "播放时从当前位置向后预先下载到本机，弱网下拖动/连续观看更流畅；短剧仍按预加载后续 3–4 集")
+                    SegmentedTabs(items: BufferSettings.options, selection: $bufferMB, label: { BufferSettings.label($0) }, idPrefix: "settings.prebuffer")
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("settings.prebuffer")
+                        .compatOnChange(of: bufferMB) { v in BufferSettings.megabytes = v }
+                }
+                .dsRow(vertical: 14)
+                DSToggleRow("去广告", isOn: Binding(get: { adStrip }, set: { adStrip = $0; HLSAdFilter.enabled = $0 }), icon: "nosign",
+                            subtitle: "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、AES 片源中的明文短片段、重复片段）；不会整段丢弃正片的分段标记")
+                    .accessibilityIdentifier("settings.adstrip")
+            }
+            Group {
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(title: "播放内核", icon: "cpu", subtitle: "自动模式按片源格式智能选核并自动回退；选择系统播放器（原生画中画、低功耗）或 MPVKit（杜比视界/HDR10/DTS/TrueHD/ASS）后将严格锁定该内核，不会自动切核")
+                    SegmentedTabs(items: Array(PlayerEngineKind.allCases), selection: Binding(get: { engineKind }, set: { engineKind = $0; PlayerEngineSettings.preferred = $0 }),
+                                  label: { $0.label }, idPrefix: "settings.engine")
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("settings.engine")
+                }
+                .dsRow(vertical: 14)
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(
+                        title: "实时 GPU 超分默认模式",
+                        icon: "sparkles.rectangle.stack",
+                        subtitle: "基于 MPVKit / libplacebo Metal 着色器实时画质重建，支持原画分屏对比"
+                    )
+                    SegmentedTabs(
+                        items: Array(VideoSRPreset.allCases),
+                        selection: $srSettings.config.preset,
+                        label: \.shortLabel,
+                        idPrefix: "settings.videoSR"
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings.videoSR")
+                }
+                .dsRow(vertical: 14)
+                DSToggleRow(
+                    "去色带与去块降噪",
+                    isOn: Binding(
+                        get: { srSettings.config.debandEnabled || srSettings.config.deblockEnabled },
+                        set: { on in
+                            srSettings.config.debandEnabled = on
+                            srSettings.config.deblockEnabled = on
+                        }
+                    ),
+                    icon: "wand.and.stars",
+                    subtitle: "减少低码率暗场色带断层与压缩块噪点"
                 )
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("settings.rate")
-                .compatOnChange(of: defaultRate) { v in
-                    UserDefaults.standard.set(v, forKey: "stv.player.rate")
+                .accessibilityIdentifier("settings.videoSR.denoise")
+                DSToggleRow(
+                    "4K 片源智能跳过超分",
+                    isOn: $srSettings.config.smartAutoActivate,
+                    icon: "4k.tv",
+                    subtitle: "检测到 2160p 及以上高分辨率片源时自动跳过超分以降低发热"
+                )
+                .accessibilityIdentifier("settings.videoSR.smartAuto")
+                DSRow("清空预缓冲缓存", icon: "externaldrive.badge.xmark", subtitle: "上限 2GB", value: ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)) {
+                    Task {
+                        PrefetchStore.shared.clearAll()
+                        cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value
+                        message = "已清空预缓冲缓存"
+                    }
                 }
-            }
-            .dsRow(vertical: 14)
-            DSToggleRow("自动连播下一集", isOn: Binding(get: { autoNext }, set: {
-                autoNext = $0
-                UserDefaults.standard.set($0, forKey: "stv.player.autoNext")
-            }), icon: "play.square.stack", subtitle: "当前集播完自动切至下一集")
-            DSToggleRow("播完连刷推荐", isOn: Binding(get: { autoNextDrama }, set: {
-                autoNextDrama = $0
-                UserDefaults.standard.set($0, forKey: "stv.player.autoNextDrama")
-            }), icon: "sparkles.tv", subtitle: "追完最后一集后自动衔接下一部推荐短剧")
-            DSToggleRow("后台播放（熄屏听剧）", isOn: Binding(get: { backgroundPlay }, set: {
-                backgroundPlay = $0
-                UserDefaults.standard.set($0, forKey: "stv.player.backgroundPlay")
-            }), icon: "headphones", subtitle: "切到后台或锁屏时保持音频继续播放，不中断连播")
-            VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: "长视频预缓冲", icon: "arrow.down.circle", subtitle: "播放时从当前位置向后预先下载到本机，弱网下拖动/连续观看更流畅；短剧仍按预加载后续 3–4 集")
-                SegmentedTabs(items: BufferSettings.options, selection: $bufferMB, label: { BufferSettings.label($0) }, idPrefix: "settings.prebuffer")
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("settings.prebuffer")
-                    .compatOnChange(of: bufferMB) { v in BufferSettings.megabytes = v }
-            }
-            .dsRow(vertical: 14)
-            DSToggleRow("去广告", isOn: Binding(get: { adStrip }, set: { adStrip = $0; HLSAdFilter.enabled = $0 }), icon: "nosign",
-                        subtitle: "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、AES 片源中的明文短片段、重复片段）；不会整段丢弃正片的分段标记")
-                .accessibilityIdentifier("settings.adstrip")
-            VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: "播放内核", icon: "cpu", subtitle: "自动模式按片源格式智能选核并自动回退；选择系统播放器（原生画中画、低功耗）或 MPVKit（杜比视界/HDR10/DTS/TrueHD/ASS）后将严格锁定该内核，不会自动切核")
-                SegmentedTabs(items: Array(PlayerEngineKind.allCases), selection: Binding(get: { engineKind }, set: { engineKind = $0; PlayerEngineSettings.preferred = $0 }),
-                              label: { $0.label }, idPrefix: "settings.engine")
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("settings.engine")
-            }
-            .dsRow(vertical: 14)
-            DSRow("清空预缓冲缓存", icon: "externaldrive.badge.xmark", subtitle: "上限 2GB", value: ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)) {
-                Task {
-                    PrefetchStore.shared.clearAll()
-                    cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value
-                    message = "已清空预缓冲缓存"
-                }
+                DSLinkRow(
+                    "实时追更与源健康中心",
+                    route: Route.subscriptionCenter,
+                    icon: "bell.badge.waveform",
+                    value: realtimeSubs.totalUnreadCount > 0 ? "+\(realtimeSubs.totalUnreadCount) 新集" : nil
+                )
             }
         }
     }

@@ -51,10 +51,17 @@ struct STVApp: App {
                 .tint(STVTheme.accent)
                 .environment(\.appVisualTheme, theme.visualTheme)
                 .task {
+                    let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+                        || NSClassFromString("XCTestCase") != nil
+                    guard !isUnitTestHost else { return }
+                    RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
+                    RealtimeSubscriptionEngine.shared.startForegroundTimer()
                     await CFCookies.restoreFromWebKit()
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     await WebDAVSync.shared.autoSyncIfNeeded()
+                    RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
                     await PluginStore.shared.autoRefreshSubscriptionsIfNeeded()
+                    _ = await RealtimeSubscriptionEngine.shared.checkNow(force: false)
                     #if DEBUG
                     // `STV_CF_SELFTEST=<url>`: run the silent solver against a public CF JS-challenge page and
                     // re-request it with URLSession (synced cookie + learned UA); results go to 站点诊断日志.
@@ -72,13 +79,29 @@ struct STVApp: App {
                     }
                     #endif
                 }
+                .onReceive(LibraryStore.shared.$allFavorites.dropFirst()) { _ in
+                    RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
+                }
+                .onReceive(SourceGate.shared.$unlocked.dropFirst()) { unlocked in
+                    if unlocked {
+                        RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
+                    }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                    let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+                        || NSClassFromString("XCTestCase") != nil
+                    guard !isUnitTestHost else { return }
+                    RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
+                    RealtimeSubscriptionEngine.shared.startForegroundTimer()
                     Task {
                         await PluginStore.shared.autoRefreshSubscriptionsIfNeeded()
+                        _ = await RealtimeSubscriptionEngine.shared.checkNow(force: false)
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
                     SourceGate.shared.relock()
+                    RealtimeSubscriptionEngine.shared.stopForegroundTimer()
+                    RealtimeSubscriptionEngine.shared.scheduleBackgroundRefresh()
                     Task {
                         await AppBackup.writeAutoBackupIfNeeded()
                         await WebDAVSync.shared.autoSyncIfNeeded()

@@ -152,6 +152,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var externalSubtitles = ExternalSubtitles()
     /// Core playing the current episode (the view mounts its surface).
     @Published var engineKind: PlayerEngineKind = .avplayer
+    @Published var srConfig: VideoSRConfig = VideoSRSettings.shared.config
+    var srSaveTask: Task<Void, Never>?
+    var pendingSRNotice: UUID?
+    @Published var srStats: VideoSRRuntimeStats = VideoSRRuntimeStats()
     @Published var muted = false
     @Published var autoNext: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNext") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoNext, forKey: "stv.player.autoNext") }
@@ -234,6 +238,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     static let addressLifetime: TimeInterval = 180
     /// When the current episode was opened (automatic retries not counted).
     var openedAt = Date.distantPast
+    /// Per-attempt clock, independent of the address refresh window spanning retries.
+    var cdnOpenStartedAt: CFTimeInterval?
     /// Stream to pick again after a fresh resolve.
     var wanted: [Int: String] = [:]
     /// Seconds played without a stall since the item opened.
@@ -326,19 +332,20 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         self.sourceResolver = resolve
         let a = AVPlayerEngine()
         self.av = a
-        if let engine {
-            self.engine = engine
-            self.engineKind = engine.kind
-        } else if PlayerEngineSettings.preferred == .mpv, let m = try? MPVPlayerEngine() {
-            self.mpvInitAttempted = true
-            self.mpvInstance = m
-            self.engine = m
-            self.engineKind = .mpv
-        } else {
-            self.engine = a
-            self.engineKind = .avplayer
-        }
+        self.engine = engine ?? a
         super.init()
+        let preferred = PlayerEngineSettings.preferred
+        if suppliedEngine == nil,
+           preferred == .mpv || (preferred == .auto && PlayerEngineSettings.shouldPreferMPVForSuperResolution(srConfig)),
+           let m = try? MPVPlayerEngine() {
+            mpvInitAttempted = true
+            mpvInstance = m
+            self.engine = m
+        }
+        engineKind = self.engine.kind
+        bindSRStats(self.engine)
+        self.engine.applySuperResolution(srConfig)
+        srStats = self.engine.superResolutionStats
     }
 
     func start() {

@@ -77,6 +77,7 @@ struct PluginsView: View {
     @ObservedObject private var cms = CMSStore.shared
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var accounts = PluginAccountManager.shared
+    @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
 
     @State private var mode: Mode = .channels
     @State private var query = ""
@@ -930,29 +931,110 @@ struct PluginsView: View {
         let updSubCount = allSubs.filter { subUpdatableCount($0) > 0 }.count
 
         Group {
-            if !allSubs.isEmpty {
+            NavigationLink(value: Route.subscriptionCenter) {
                 HStack(spacing: 10) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Image(systemName: "bell.badge")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(STVTheme.accent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("自动更新订阅源")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(STVTheme.text)
-                        Text("启动或回到前台时每 6 小时静默刷新一次")
+                        HStack(spacing: 6) {
+                            Text("实时追更与源健康")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(STVTheme.text)
+                            if realtimeSubs.visibleTotalUnreadCount > 0 {
+                                DSStatus(text: "+\(realtimeSubs.visibleTotalUnreadCount) 新集", tone: .accent)
+                            }
+                        }
+                        Text("自动检测收藏追更、订阅增量变更与节点延迟")
                             .font(.system(size: 11.5))
                             .foregroundStyle(STVTheme.tertiary)
+                            .lineLimit(1)
                     }
-                    Spacer(minLength: 8)
-                    Toggle("", isOn: $store.autoRefreshSubscriptions)
-                        .labelsHidden()
-                        .tint(STVTheme.accent)
+                    Spacer(minLength: 6)
+                    Text("追更中心")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(STVTheme.accent)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(STVTheme.accentSoft, in: Capsule())
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(STVTheme.tertiary)
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.vertical, 11)
+                .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(PressScale(scale: 0.985))
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .accessibilityIdentifier("plugins.sub.center")
+
+            if !allSubs.isEmpty {
+                let intervalLabel = store.autoRefreshIntervalMinutes >= 60
+                    ? "\(store.autoRefreshIntervalMinutes / 60) 小时"
+                    : "\(store.autoRefreshIntervalMinutes) 分钟"
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(STVTheme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自动更新订阅源")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(STVTheme.text)
+                            Text("每 \(intervalLabel) 静默 ETag 增量同步")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(STVTheme.tertiary)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle("", isOn: $store.autoRefreshSubscriptions)
+                            .labelsHidden()
+                            .tint(STVTheme.accent)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("同步频率")
+                            .font(.system(size: 12))
+                            .foregroundStyle(STVTheme.secondary)
+                        Spacer(minLength: 4)
+                        ForEach([(15, "15分"), (60, "1小时"), (360, "6小时")], id: \.0) { mins, label in
+                            Button {
+                                DS.tick()
+                                withAnimation(DS.select) { store.autoRefreshIntervalMinutes = mins }
+                            } label: {
+                                Text(label)
+                            }
+                            .buttonStyle(ToneChipStyle(on: store.autoRefreshIntervalMinutes == mins, small: true))
+                        }
+                    }
+                    .opacity(store.autoRefreshSubscriptions ? 1 : 0.45)
+                    .disabled(!store.autoRefreshSubscriptions)
+
+                    Hairline()
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("安全小版本自动静默更新")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(STVTheme.text)
+                            Text("权限与签名无变化的小版本自动静默升级")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(STVTheme.tertiary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle("", isOn: $store.autoApplySafePluginUpdates)
+                            .labelsHidden()
+                            .tint(STVTheme.accent)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
                 .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .padding(.horizontal, 16)
-                .padding(.top, 12)
+                .padding(.top, 10)
 
                 DSTextField("搜索订阅源名称或域名…", text: $subQuery, icon: "magnifyingglass")
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -1061,11 +1143,20 @@ struct PluginsView: View {
                             .lineLimit(1)
                         if upd > 0 { DSStatus(text: "\(upd) 更新", tone: .accent) }
                         if s.error != nil { DSStatus(text: "失败", tone: .warn) }
+                        if let ms = s.lastLatencyMs, ms >= 0, s.error == nil {
+                            DSStatus(text: "\(ms)ms", tone: ms < 800 ? .ok : (ms < 2000 ? .muted : .warn))
+                        }
                     }
                     Text(s.error ?? "共 \(total) 个插件 · 已装 \(inst) · 未装 \(missing)")
                         .font(.system(size: 12.5))
                         .foregroundStyle(s.error != nil ? STVTheme.accentWarm : STVTheme.secondary)
                         .lineLimit(1)
+                    if let diff = s.lastDiffSummary, !diff.isEmpty {
+                        Text(diff)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(STVTheme.accent)
+                            .lineLimit(1)
+                    }
                     Text(s.url)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(STVTheme.tertiary)

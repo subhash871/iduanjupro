@@ -36,6 +36,14 @@ import UIKit
     private weak var pipController: AVPictureInPictureController?
     private var isPiPActive = false
     private var generation = 0
+    private var activeSRConfig = VideoSRConfig()
+    var onSRStatsChange: ((VideoSRRuntimeStats) -> Void)?
+    private var cachedSRStats = VideoSRRuntimeStats() {
+        didSet { if oldValue != cachedSRStats { onSRStatsChange?(cachedSRStats) } }
+    }
+    private var srTask: Task<Void, Never>?
+    private var srParameters: VideoSRParameters?
+    private var redrawTask: Task<Void, Never>?
     private var audioGroup: AVMediaSelectionGroup?
     private var legibleGroup: AVMediaSelectionGroup?
     private(set) var audioTracks: [MediaTrack] = []
@@ -66,6 +74,8 @@ import UIKit
     }
 
     deinit {
+        srTask?.cancel()
+        redrawTask?.cancel()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let mediaResetObserver { NotificationCenter.default.removeObserver(mediaResetObserver) }
     }
@@ -88,8 +98,9 @@ import UIKit
             item.preferredForwardBufferDuration = 0
         } else {
             // AVPlayer otherwise buffers only what it predicts it needs, which stalls on jittery CDNs.
-            item.preferredForwardBufferDuration = 12
+            item.preferredForwardBufferDuration = 18
         }
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         let itemURL: URL? = {
             switch src {
             case .file(let u), .direct(let u), .remote(let u, _): return u
@@ -108,10 +119,16 @@ import UIKit
         player.volume = 1.0
         item.nowPlayingInfo = [MPMediaItemPropertyTitle: title]
         audioGroup = nil; legibleGroup = nil; audioTracks = []; subtitleTracks = []; selectedAudio = nil; selectedSubtitle = nil
+        resetSuperResolution()
         player.replaceCurrentItem(with: item)
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self, self.generation == gen, item.status == .failed else { return }
+                guard let self, self.generation == gen else { return }
+                if item.status == .readyToPlay, self.activeSRConfig.preset != .off {
+                    self.applySuperResolution(self.activeSRConfig)
+                    return
+                }
+                guard item.status == .failed else { return }
                 #if DEBUG
                 let ns = item.error as NSError?
                 let under = (ns?.userInfo[NSUnderlyingErrorKey] as? NSError).map { "\($0.domain) \($0.code)" } ?? "-"
@@ -120,6 +137,7 @@ import UIKit
                 self.onFailed?(item.error)
             }
         }
+        if item.status == .readyToPlay, activeSRConfig.preset != .off { applySuperResolution(activeSRConfig) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -230,6 +248,7 @@ import UIKit
 
     func stop() {
         seekingCount = 0
+        resetSuperResolution()
         transport.acceptingRequests = false
         transport.suppress(for: 0.5)
         generation += 1
@@ -326,6 +345,100 @@ import UIKit
         didSet { view.playerLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect }
     }
 
+    // MARK: Super resolution
+
+    var superResolutionStats: VideoSRRuntimeStats { cachedSRStats }
+
+    private func resetSuperResolution() {
+        srTask?.cancel()
+        srTask = nil
+        redrawTask?.cancel()
+        redrawTask = nil
+        srParameters = nil
+        cachedSRStats = VideoSRRuntimeStats()
+    }
+
+    func applySuperResolution(_ config: VideoSRConfig) {
+        activeSRConfig = config
+        guard let item = player.currentItem, item.status == .readyToPlay else { return }
+        let source = srParameters == nil ? item.presentationSize : cachedSRStats.sourceResolution
+        let scale = view.window?.screen.scale ?? UIScreen.main.scale
+        let drawable = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
+        let decision = VideoSRShaderManager.shouldActivateSR(
+            config: config, sourceSize: source, drawableSize: drawable,
+            isHDR: false, thermalState: ProcessInfo.processInfo.thermalState
+        )
+        guard decision.active, expectsVideo, !isHLSItem else {
+            if srParameters != nil { item.videoComposition = nil }
+            resetSuperResolution()
+            return
+        }
+        if let parameters = srParameters, item.videoComposition != nil {
+            let previous = parameters.snapshot
+            if previous.preset == config.preset, previous.debandEnabled == config.debandEnabled,
+               previous.deblockEnabled == config.deblockEnabled {
+                parameters.snapshot = config
+                if previous != config { redrawPausedFrame() }
+            } else {
+                installComposition(on: item, source: source)
+            }
+            return
+        }
+        // The pending probe reads the latest config when it completes.
+        guard srTask == nil else { return }
+        srTask = Task { [weak self] in
+            let composable = try? await item.asset.load(.isComposable)
+            guard !Task.isCancelled, composable == true else {
+                if !Task.isCancelled { self?.srTask = nil }
+                return
+            }
+            let hdrTracks = try? await item.asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)
+            guard !Task.isCancelled, let self, self.player.currentItem === item else { return }
+            self.srTask = nil
+            guard hdrTracks?.isEmpty == true, item.status == .readyToPlay else { return }
+            self.installComposition(on: item, source: source)
+        }
+    }
+
+    private func installComposition(on item: AVPlayerItem, source: CGSize) {
+        let parameters = VideoSRParameters(activeSRConfig)
+        VideoSRShaderManager.applyCoreImageFallback(to: item, parameters: parameters)
+        var stats = VideoSRRuntimeStats()
+        stats.sourceResolution = source
+        if let composition = item.videoComposition {
+            srParameters = parameters
+            stats.activePreset = activeSRConfig.preset
+            stats.isActiveOnCurrentFrame = true
+            stats.supportsSplitCompare = true
+            stats.outputResolution = composition.renderSize
+            if source.width > 0, source.height > 0 {
+                stats.scaleFactor = Double(min(composition.renderSize.width / source.width, composition.renderSize.height / source.height))
+            }
+            stats.shaderNames = ["Core Image"]
+        }
+        cachedSRStats = stats
+    }
+
+    func updateSplitComparePosition(_ position: Double) {
+        guard position.isFinite else { return }
+        activeSRConfig.splitPosition = position
+        guard activeSRConfig.splitCompareEnabled, let parameters = srParameters else { return }
+        parameters.snapshot = activeSRConfig
+        redrawPausedFrame()
+    }
+
+    private func redrawPausedFrame() {
+        guard isPaused, redrawTask == nil, let item = player.currentItem else { return }
+        redrawTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(40))
+            guard !Task.isCancelled, let self else { return }
+            self.redrawTask = nil
+            guard self.player.currentItem === item, self.isPaused, !self.isSeeking,
+                  item.status == .readyToPlay, item.currentTime().isNumeric else { return }
+            item.seek(to: item.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+        }
+    }
+
     // MARK: Tracks (AVMediaSelection)
 
     /// `displayName` is "Unknown language" (in the system's language) for tracks without one.
@@ -336,12 +449,16 @@ import UIKit
     }
 
     private func refreshTracks(_ item: AVPlayerItem) async {
-        if let g = try? await item.asset.loadMediaSelectionGroup(for: .audible) {
+        let audible = try? await item.asset.loadMediaSelectionGroup(for: .audible)
+        guard player.currentItem === item else { return }
+        if let g = audible {
             audioGroup = g
             audioTracks = g.options.enumerated().map { MediaTrack(id: $0.offset, title: Self.title($0.element, "音轨 \($0.offset + 1)"), language: $0.element.extendedLanguageTag) }
             selectedAudio = item.currentMediaSelection.selectedMediaOption(in: g).flatMap { g.options.firstIndex(of: $0) }
         }
-        if let g = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
+        let legible = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+        guard player.currentItem === item else { return }
+        if let g = legible {
             legibleGroup = g
             subtitleTracks = g.options.enumerated().map { MediaTrack(id: $0.offset, title: Self.title($0.element, "字幕 \($0.offset + 1)"), language: $0.element.extendedLanguageTag) }
             selectedSubtitle = item.currentMediaSelection.selectedMediaOption(in: g).flatMap { g.options.firstIndex(of: $0) }
@@ -365,6 +482,7 @@ import UIKit
         guard let item = player.currentItem else { return PlayerTech() }
         var t = await PlayerTech.read(item, stream: stream)
         t.engine = kind.short
+        t.srSummary = cachedSRStats.statusSummary
         if audioGroup == nil, legibleGroup == nil, let item = player.currentItem { await refreshTracks(item) }
         return t
     }

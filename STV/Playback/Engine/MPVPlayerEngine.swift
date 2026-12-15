@@ -89,7 +89,7 @@ final class MPVMetalView: UIView {
 
     private var mpv: OpaquePointer?
     private let eventQueue = DispatchQueue(label: "stv.mpv.events", qos: .userInitiated)
-    private var shuttingDown = false
+    nonisolated private var shuttingDown: Bool { state.read { $0.shuttingDown } }
     private var mounted = false
     private var generation = 0
     private var loadContinuation: CheckedContinuation<Void, Error>?
@@ -101,7 +101,7 @@ final class MPVMetalView: UIView {
     private static let videoQueueKey = DispatchSpecificKey<Void>()
     private let videoQueue: DispatchQueue = {
         let q = DispatchQueue(label: "stv.mpv.video", qos: .userInitiated)
-        q.setSpecific(key: MPVPlayerEngine.videoQueueKey, value: ())
+        q.setSpecific(key: MPVPlayerEngine.videoQueueKey, value: Void())
         return q
     }()
     private var lifecycleObservers: [NSObjectProtocol] = []
@@ -109,6 +109,12 @@ final class MPVMetalView: UIView {
     private var savedVidForBackground = "auto"
     private var resumeAfterBackground = false
     private var detectedHDR = false
+    private var activeSRConfig: VideoSRConfig = .init()
+    var onSRStatsChange: ((VideoSRRuntimeStats) -> Void)?
+    private var cachedSRStats = VideoSRRuntimeStats() {
+        didSet { if oldValue != cachedSRStats { onSRStatsChange?(cachedSRStats) } }
+    }
+    private var splitTask: Task<Void, Never>?
 
     private func syncEDR() {
         if hostView.metalLayer.wantsExtendedDynamicRangeContent != detectedHDR {
@@ -122,8 +128,12 @@ final class MPVMetalView: UIView {
         struct Values {
             var time = 0.0, duration = 0.0, buffered = 0.0, startTime = 0.0
             var size = CGSize.zero
+            var outputSize = CGSize.zero
+            var srRevision = 0
+            var shaderList = ""
             var pausedForCache = false, coreIdle = true, playbackStarted = false, eofReached = false, paused = true
             var seeking = false, seekTarget = 0.0, seekStartedAt: CFTimeInterval = 0
+            var shuttingDown = false
             var backgroundSuspended = false
             /// Bumped by `load`: late events of the previous file must not overwrite the new file's state.
             var accepting = true
@@ -177,6 +187,7 @@ final class MPVMetalView: UIView {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.mounted {
+                    self.refreshSuperResolution()
                     self.voNeedsInitialRefit = false
                     self.scheduleVideoRefit()
                 } else {
@@ -189,7 +200,9 @@ final class MPVMetalView: UIView {
     }
 
     deinit {
-        shuttingDown = true
+        state.write { $0.shuttingDown = true }
+        splitTask?.cancel()
+        state.write { $0.srRevision &+= 1 }
         refitTask?.cancel()
         lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
         if DispatchQueue.getSpecific(key: Self.videoQueueKey) == nil {
@@ -210,7 +223,8 @@ final class MPVMetalView: UIView {
 
     func shutdown() {
         guard !shuttingDown else { return }
-        shuttingDown = true
+        state.write { $0.shuttingDown = true }
+        resetSuperResolution()
         generation += 1
         hostView.onResize = nil
         refitTask?.cancel()
@@ -243,6 +257,11 @@ final class MPVMetalView: UIView {
     private func observeAppLifecycle() {
         let nc = NotificationCenter.default
         lifecycleObservers.append(
+            nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshSuperResolution() }
+            }
+        )
+        lifecycleObservers.append(
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.handleDidEnterBackground() }
             }
@@ -264,6 +283,7 @@ final class MPVMetalView: UIView {
         refitTask?.cancel()
         suspendedForBackground = true
         state.write { $0.backgroundSuspended = true }
+        resetSuperResolution()
         resumeAfterBackground = mounted && !cachedPaused
         let currentVid = getStringProperty("vid") ?? "auto"
         savedVidForBackground = (currentVid == "no" || currentVid.isEmpty) ? "auto" : currentVid
@@ -311,6 +331,7 @@ final class MPVMetalView: UIView {
                 _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
             }
         }
+        refreshSuperResolution()
     }
 
     private func configureOptions(_ handle: OpaquePointer) {
@@ -329,6 +350,11 @@ final class MPVMetalView: UIView {
         // Enable native HDR / Dolby Vision colorspace hint (libdovi parses Profile 5/7/8 RPU).
         setOpt("target-colorspace-hint", "yes")
         setOpt("tone-mapping", "auto")
+        setOpt("scale", "ewa_lanczossharp")
+        setOpt("dscale", "mitchell")
+        setOpt("cscale", "ewa_lanczos")
+        setOpt("correct-downscaling", "yes")
+        setOpt("sigmoid-upscaling", "yes")
         // Audio: AudioUnit output with FFmpeg decoding DTS / DTS-HD / TrueHD / AC3 / E-AC3.
         // Pin `video-sync=audio` + `autosync=30` + `audio-stream-silence=yes` to prevent cumulative A/V drift
         // across multi-hour playback, AudioUnit jitter, or HLS segment discontinuities.
@@ -342,16 +368,16 @@ final class MPVMetalView: UIView {
         setOpt("keep-open", "yes")
         setOpt("pause", "yes")
         setOpt("sub-auto", "fuzzy")
-        setOpt("demuxer-max-bytes", "64MiB")
-        setOpt("demuxer-max-back-bytes", "16MiB")
+        setOpt("demuxer-max-bytes", "96MiB")
+        setOpt("demuxer-max-back-bytes", "24MiB")
         setOpt("demuxer-seekable-cache", "yes")
-        // Start as soon as there is something to show: standard 5s probe (finishes immediately on valid streams
-        // while avoiding premature -17 errors on delayed keyframes), no initial cache pause, small stall refill.
-        setOpt("demuxer-lavf-analyzeduration", "5")
+        // Bound startup probing while leaving room for delayed keyframes.
+        setOpt("demuxer-lavf-analyzeduration", "2.0")
+        setOpt("demuxer-lavf-probesize", "2097152")
         setOpt("demuxer-lavf-o", "allowed_extensions=ALL")
         setOpt("cache-pause-initial", "no")
-        setOpt("cache-pause-wait", "1.5")
-        setOpt("demuxer-readahead-secs", "30")
+        setOpt("cache-pause-wait", "0.6")
+        setOpt("demuxer-readahead-secs", "45")
         setOpt("hls-bitrate", "max")
         setOpt("network-timeout", "10")
         setOpt("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3")
@@ -372,6 +398,8 @@ final class MPVMetalView: UIView {
         mpv_observe_property(handle, 9, "aid", MPV_FORMAT_INT64)
         mpv_observe_property(handle, 10, "sid", MPV_FORMAT_INT64)
         mpv_observe_property(handle, 11, "core-idle", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 12, "osd-width", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 13, "osd-height", MPV_FORMAT_INT64)
     }
 
     private func startEventLoop() {
@@ -382,11 +410,11 @@ final class MPVMetalView: UIView {
                 guard let eventPtr = mpv_wait_event(handle, -1) else { continue }
                 let event = eventPtr.pointee
                 if event.event_id == MPV_EVENT_NONE {
-                    guard let self, !self.shuttingDown else { break }
+                    guard self != nil, !state.read({ $0.shuttingDown }) else { break }
                     continue
                 }
                 if event.event_id == MPV_EVENT_SHUTDOWN { break }
-                guard let self, !self.shuttingDown else { break }
+                guard self != nil, !state.read({ $0.shuttingDown }) else { break }
 
                 switch event.event_id {
                 case MPV_EVENT_START_FILE:
@@ -401,13 +429,13 @@ final class MPVMetalView: UIView {
                     // Enable event acceptance synchronously on `eventQueue` so `MPV_EVENT_PLAYBACK_RESTART` and
                     // initial `time-pos` arriving microseconds later (e.g. local CENC proxy / cached MP4) are not dropped
                     // before `@MainActor` runs `handleFileLoaded()`.
-                    let relevant = state.write { v -> Bool in
-                        guard !v.awaitingStartFile, v.activeEntryID >= 0 else { return false }
+                    let entryID = state.write { v -> Int64? in
+                        guard !v.awaitingStartFile, v.activeEntryID > 0 else { return nil }
                         v.accepting = true
-                        return true
+                        return v.activeEntryID
                     }
-                    guard relevant else { continue }
-                    Task { @MainActor [weak self] in self?.handleFileLoaded() }
+                    guard let entryID else { continue }
+                    Task { @MainActor [weak self] in self?.handleFileLoaded(entryID: entryID) }
 
                 case MPV_EVENT_PLAYBACK_RESTART:
                     state.write {
@@ -438,12 +466,14 @@ final class MPVMetalView: UIView {
                         Self.storeDouble(tag, p.assumingMemoryBound(to: Double.self).pointee, in: state)
                     } else if prop.format == MPV_FORMAT_FLAG, let p = prop.data {
                         let val = p.assumingMemoryBound(to: Int32.self).pointee != 0
-                        if Self.storeFlag(tag, val, in: state) {
-                            Task { @MainActor [weak self] in self?.handleEOF() }
+                        if let entryID = Self.storeFlag(tag, val, in: state) {
+                            Task { @MainActor [weak self] in self?.handleEOF(entryID: entryID) }
                         }
                     } else if prop.format == MPV_FORMAT_INT64, let p = prop.data {
                         let val = p.assumingMemoryBound(to: Int64.self).pointee
-                        if !Self.storeInt(tag, val, in: state) {
+                        if Self.storeVideoDimension(tag, val, in: state) {
+                            Task { @MainActor [weak self] in self?.refreshSuperResolution() }
+                        } else if tag == 9 || tag == 10 {
                             Task { @MainActor [weak self] in self?.handleTrackProp(tag, val) }
                         }
                     }
@@ -455,11 +485,17 @@ final class MPVMetalView: UIView {
         }
     }
 
-    private func handleFileLoaded() {
+    private func isCurrentEntry(_ id: Int64) -> Bool {
+        state.read { !$0.shuttingDown && !$0.awaitingStartFile && $0.activeEntryID == id }
+    }
+
+    private func handleFileLoaded(entryID: Int64) {
+        guard isCurrentEntry(entryID) else { return }
         // Do not clear waiting here: FILE_LOADED fires as soon as playlist metadata / duration is parsed,
         // before the first video frame is actually decoded and output (core-idle -> false / PLAYBACK_RESTART).
-        state.write { $0.accepting = true }
         refreshTrackLists()
+        refreshHDR()
+        refreshSuperResolution()
         if let cont = loadContinuation {
             loadContinuation = nil
             cont.resume()
@@ -467,8 +503,7 @@ final class MPVMetalView: UIView {
     }
 
     private func handleEndFile(reason: mpv_end_file_reason, error: Int32, entryID: Int64) {
-        let stillCurrent = state.read { !$0.awaitingStartFile && $0.activeEntryID == entryID }
-        guard stillCurrent else { return }
+        guard isCurrentEntry(entryID) else { return }
         if reason == MPV_END_FILE_REASON_ERROR {
             let msg = String(cString: mpv_error_string(error))
             if let cont = loadContinuation {
@@ -510,11 +545,14 @@ final class MPVMetalView: UIView {
         }
     }
 
-    /// True when the file reached its end (the only flag the main actor has to act on).
-    nonisolated private static func storeFlag(_ tag: UInt64, _ val: Bool, in state: State) -> Bool {
+    /// Snapshot the EOF entry under the same lock as the flag update.
+    nonisolated private static func storeFlag(_ tag: UInt64, _ val: Bool, in state: State) -> Int64? {
         if tag == 6 {
-            state.write { $0.eofReached = val }
-            return val
+            return state.write { v in
+                guard v.accepting, !v.awaitingStartFile, v.activeEntryID > 0 else { return nil }
+                v.eofReached = val
+                return val ? v.activeEntryID : nil
+            }
         }
         state.write { v in
             switch tag {
@@ -528,19 +566,27 @@ final class MPVMetalView: UIView {
             default: break
             }
         }
-        return false
+        return nil
     }
 
-    /// False for properties the main actor owns (track selection).
-    nonisolated private static func storeInt(_ tag: UInt64, _ val: Int64, in state: State) -> Bool {
-        guard tag == 7 || tag == 8 else { return false }
-        state.write { v in
-            if tag == 7 { v.size.width = CGFloat(max(0, val)) } else { v.size.height = CGFloat(max(0, val)) }
+    nonisolated private static func storeVideoDimension(_ tag: UInt64, _ val: Int64, in state: State) -> Bool {
+        let pixels = CGFloat(max(0, val))
+        return state.write { v in
+            switch tag {
+            case 7: v.size.width = pixels
+            case 8: v.size.height = pixels
+            case 12: v.outputSize.width = pixels
+            case 13: v.outputSize.height = pixels
+            default: return false
+            }
+            return true
         }
-        return true
     }
 
-    private func handleEOF() { if mounted { onEnded?() } }
+    private func handleEOF(entryID: Int64) {
+        guard mounted, isCurrentEntry(entryID), state.read({ $0.eofReached }) else { return }
+        onEnded?()
+    }
 
     private func handleTrackProp(_ tag: UInt64, _ val: Int64) {
         switch tag {
@@ -621,6 +667,7 @@ final class MPVMetalView: UIView {
         generation += 1
         let gen = generation
         mounted = false
+        resetSuperResolution()
         refitMaskUntil = 0
         state.write { v in
             v.pausedForCache = false
@@ -636,6 +683,7 @@ final class MPVMetalView: UIView {
             v.duration = 0
             v.buffered = 0
             v.size = .zero
+            v.outputSize = .zero
             v.accepting = false
         }
         cachedAudioTracks = []
@@ -693,7 +741,10 @@ final class MPVMetalView: UIView {
             let rc = self.command(["loadfile", target, "replace"])
             if rc < 0, let pending = self.loadContinuation {
                 self.loadContinuation = nil
-                self.state.write { $0.awaitingStartFile = false }
+                self.state.write {
+                    $0.awaitingStartFile = false
+                    $0.activeEntryID = -1
+                }
                 pending.resume(throwing: Failure.engine("MPV 加载命令失败 (\(rc))"))
             }
         }
@@ -775,6 +826,7 @@ final class MPVMetalView: UIView {
 
     func stop() {
         generation += 1
+        resetSuperResolution()
         refitTask?.cancel()
         refitMaskUntil = 0
         let wasSuspended = suspendedForBackground
@@ -922,9 +974,104 @@ final class MPVMetalView: UIView {
     var fill: Bool = false {
         didSet {
             hostView.setFill(fill)
+            if fill != oldValue { refreshSuperResolution() }
             guard let handle = mpv else { return }
             var panscan: Double = fill ? 1.0 : 0.0
             _ = mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
+        }
+    }
+
+    // MARK: Super resolution
+
+    var superResolutionStats: VideoSRRuntimeStats { cachedSRStats }
+
+    func applySuperResolution(_ config: VideoSRConfig) {
+        splitTask?.cancel()
+        splitTask = nil
+        activeSRConfig = config
+        refreshSuperResolution()
+    }
+
+    func updateSplitComparePosition(_ position: Double) {
+        guard position.isFinite else { return }
+        activeSRConfig.splitPosition = min(1, max(0, position))
+        guard activeSRConfig.splitCompareEnabled, activeSRConfig.preset != .off,
+              mounted, !shuttingDown, !suspendedForBackground, splitTask == nil else { return }
+        // Sample the latest position once per interval, even during a continuous drag.
+        splitTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(36))
+            guard !Task.isCancelled, let self else { return }
+            self.splitTask = nil
+            self.refreshSuperResolution()
+        }
+    }
+
+    private func resetSuperResolution() {
+        splitTask?.cancel()
+        splitTask = nil
+        state.write { $0.srRevision &+= 1 }
+        cachedSRStats = VideoSRRuntimeStats()
+    }
+
+    private func refreshSuperResolution() {
+        let state = self.state
+        guard !shuttingDown, !suspendedForBackground, let handle = mpv,
+              state.read({ $0.accepting && $0.activeEntryID > 0 }) else { return }
+        let (revision, source, osd) = state.write { v in
+            v.srRevision &+= 1
+            return (v.srRevision, v.size, v.outputSize)
+        }
+        let output = hostView.hasValidDrawableSize ? hostView.currentDrawableSize : osd
+        let config = activeSRConfig
+        let hdr = detectedHDR
+        let thermal = ProcessInfo.processInfo.thermalState
+        let fill = self.fill
+        // Keep shader file I/O and libmpv writes serialized with VO recovery. A new request,
+        // stop, or shutdown invalidates pending work before the handle can be destroyed.
+        videoQueue.async { [weak self] in
+            guard state.read({ !$0.backgroundSuspended && $0.srRevision == revision }) else { return }
+            let decision = VideoSRShaderManager.shouldActivateSR(
+                config: config, sourceSize: source, drawableSize: output, isHDR: hdr, thermalState: thermal
+            )
+            let urls = decision.active ? VideoSRShaderManager.shaderFileURLs(
+                for: config, sourceSize: source, drawableSize: output, isHDR: hdr, thermalState: thermal
+            ) : []
+            let shaderList = VideoSRShaderManager.gpuNextShaderListValue(for: urls)
+            guard state.read({ !$0.shuttingDown && !$0.backgroundSuspended && $0.srRevision == revision }) else { return }
+            let previous = state.read { $0.shaderList }
+            var active = !shaderList.isEmpty
+            if shaderList != previous {
+                if mpv_set_property_string(handle, "glsl-shaders", shaderList) >= 0 {
+                    state.write { $0.shaderList = shaderList }
+                } else {
+                    active = false
+                    if !previous.isEmpty, !shaderList.isEmpty,
+                       mpv_set_property_string(handle, "glsl-shaders", "") >= 0 {
+                        state.write { $0.shaderList = "" }
+                    }
+                }
+                let rcas = urls.contains { $0.lastPathComponent.lowercased().contains("rcas") }
+                let sharpen = active && !rcas ? min(1, max(0, config.sharpenStrength)) * 0.2 : 0
+                _ = mpv_set_property_string(handle, "deband", active && config.debandEnabled ? "yes" : "no")
+                _ = mpv_set_property_string(handle, "sharpen", String(sharpen))
+            }
+            var stats = VideoSRRuntimeStats()
+            stats.activePreset = active ? decision.effectivePreset : .off
+            stats.isActiveOnCurrentFrame = active
+            stats.supportsSplitCompare = active && !hdr && (!config.splitCompareEnabled ||
+                URL(fileURLWithPath: shaderList).lastPathComponent.hasPrefix("Compare_Combined_"))
+            stats.sourceResolution = source
+            stats.outputResolution = output
+            if source.width > 0, source.height > 0, output.width > 0, output.height > 0 {
+                let x = output.width / source.width, y = output.height / source.height
+                stats.scaleFactor = Double(fill ? max(x, y) : min(x, y))
+            }
+            stats.shaderNames = active ? urls.map(\.lastPathComponent) : []
+            stats.thermalThrottled = decision.throttled
+            Task { @MainActor [weak self, stats] in
+                guard let self, state.read({ !$0.shuttingDown && $0.srRevision == revision }) else { return }
+                self.cachedSRStats = stats
+            }
         }
     }
 
@@ -1019,6 +1166,17 @@ final class MPVMetalView: UIView {
         }
     }
 
+    private func refreshHDR() {
+        let primaries = getStringProperty("video-params/primaries")?.lowercased() ?? ""
+        let gamma = getStringProperty("video-params/gamma")?.lowercased() ?? ""
+        let sigPeak = getDoubleProperty("video-params/sig-peak") ?? 1.0
+        let hdr = primaries.contains("bt.2020") || gamma.contains("pq") || gamma.contains("hlg") || sigPeak > 1.5
+        if detectedHDR != hdr {
+            detectedHDR = hdr
+            syncEDR()
+        }
+    }
+
     func tech(stream: HGStream?) async -> PlayerTech {
         var t = PlayerTech()
         let size = presentationSize
@@ -1028,17 +1186,12 @@ final class MPVMetalView: UIView {
         if let fps = getDoubleProperty("estimated-vf-fps") ?? getDoubleProperty("container-fps"), fps > 0 {
             t.fps = Int(fps.rounded())
         }
-        let primaries = getStringProperty("video-params/primaries")?.lowercased() ?? ""
-        let gamma = getStringProperty("video-params/gamma")?.lowercased() ?? ""
-        let sigPeak = getDoubleProperty("video-params/sig-peak") ?? 1.0
-        if primaries.contains("bt.2020") || gamma.contains("pq") || gamma.contains("hlg") || sigPeak > 1.5 {
-            t.hdr = true
-            t.bitDepth = 10
-        }
-        if detectedHDR != t.hdr {
-            detectedHDR = t.hdr
-            syncEDR()
-        }
+        let wasHDR = detectedHDR
+        refreshHDR()
+        if wasHDR != detectedHDR { refreshSuperResolution() }
+        t.hdr = detectedHDR
+        if t.hdr { t.bitDepth = 10 }
+        t.srSummary = cachedSRStats.statusSummary
         if let br = getDoubleProperty("video-bitrate"), br > 0 {
             t.bitrate = br / 1_000_000
         } else if let b = stream?.bitrate, b > 0 {

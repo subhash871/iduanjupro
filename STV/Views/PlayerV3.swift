@@ -23,11 +23,30 @@ struct PlayerTechStrip: View {
                          tech.fps > 0 ? "\(tech.fps) fps" : ""].filter { !$0.isEmpty }
             HStack(spacing: 6) {
                 Text(parts.joined(separator: " · "))
+                    .minimumScaleFactor(0.84)
                 if !landscape && !tech.engine.isEmpty { Text(tech.engine).accessibilityIdentifier("player.engine").opacity(0.7) }
                 if !landscape && tech.network > 0 { Text(PlayerTech.speed(tech.network)).monospacedDigit() }
+                if !tech.srSummary.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(tech.srSummary)
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(PlayerPalette.signal)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(PlayerPalette.signalSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(PlayerPalette.signal.opacity(0.45), lineWidth: 0.5))
+                    .fixedSize()
+                    .accessibilityIdentifier("player.tech.sr")
+                }
             }
             .font(.system(size: 11, weight: .medium)).tracking(0.3).foregroundStyle(.white.opacity(0.55))
-            .lineLimit(1).fixedSize().shadow(color: .black.opacity(0.4), radius: 2)
+            .lineLimit(1)
+            .fixedSize(horizontal: landscape || tech.srSummary.isEmpty, vertical: true)
+            .padding(.horizontal, landscape ? 0 : 12)
+            .shadow(color: .black.opacity(0.4), radius: 2)
             .accessibilityElement(children: .combine).accessibilityIdentifier("player.tech")
         }
     }
@@ -212,7 +231,7 @@ struct PlayerLiveBadge: View {
 // MARK: Actions
 
 enum PlayerPanel: String, Identifiable {
-    case episodes, quality, rates, audio, subtitles, danmaku, more, guide
+    case episodes, quality, rates, audio, subtitles, danmaku, superRes, more, guide
     var id: Self { self }
 }
 
@@ -337,13 +356,26 @@ struct PlayerPortraitDock: View {
     }
 }
 
-/// Landscape: labelled glass capsules.
+/// Landscape: labelled glass capsules that adaptively tighten and scroll on compact screens so chips never clip.
 struct PlayerActionChips: View {
     let actions: [PlayerAction]
+
     var body: some View {
-        LiquidGlassGroup(spacing: 8) {
-            HStack(spacing: 8) {
-                ForEach(actions) { PlayerChip(action: $0) }
+        ViewThatFits(in: .horizontal) {
+            chipRow(compact: false)
+            chipRow(compact: true)
+            ScrollView(.horizontal, showsIndicators: false) {
+                chipRow(compact: true)
+                    .padding(.vertical, 2)
+            }
+            .compatScrollBounceBasedOnSize(axes: .horizontal)
+        }
+    }
+
+    private func chipRow(compact: Bool) -> some View {
+        LiquidGlassGroup(spacing: compact ? 6 : 8) {
+            HStack(spacing: compact ? 6 : 8) {
+                ForEach(actions) { PlayerChip(action: $0, compact: compact) }
             }
         }
     }
@@ -351,17 +383,23 @@ struct PlayerActionChips: View {
 
 struct PlayerChip: View {
     let action: PlayerAction
+    var compact: Bool = false
+
     var body: some View {
         let on = action.active || action.accent
         Button(action: action.action) {
-            HStack(spacing: 6) {
-                Image(systemName: action.symbol).font(.system(size: 14, weight: .regular))
+            HStack(spacing: compact ? 4.5 : 6) {
+                Image(systemName: action.symbol)
+                    .font(.system(size: compact ? 12.5 : 14, weight: .regular))
                     .foregroundStyle(on ? PlayerPalette.signal : PlayerPalette.ivory)
                 (Text(action.title).foregroundColor(on ? PlayerPalette.signal : .white.opacity(0.86))
                  + Text(action.value.map { " " + $0 } ?? "").fontWeight(.semibold).foregroundColor(on ? PlayerPalette.signal : .white))
-                    .font(.system(size: 13)).lineLimit(1).fixedSize()
+                    .font(.system(size: compact ? 12 : 13))
+                    .lineLimit(1)
+                    .fixedSize()
             }
-            .padding(.horizontal, 13).frame(height: 36)
+            .padding(.horizontal, compact ? 10 : 13)
+            .frame(height: compact ? 34 : 36)
             .liquidGlassCapsule(tone: .clear, interactive: true, onMedia: true)
             .opacity(action.dimmed ? 0.45 : 1)
             .contentShape(Capsule())
@@ -843,6 +881,9 @@ struct MoreSettingsPopover: View {
     var qualityLabel: String? = nil
     var onOpenQuality: (() -> Void)? = nil
     var onOpenAudio: (() -> Void)? = nil
+    var superResLabel: String? = nil
+    var superResActive: Bool = false
+    var onOpenSuperRes: (() -> Void)? = nil
     let onClose: () -> Void
     let onOpenDanmaku: () -> Void
     let onFillScreen: (Bool) -> Void
@@ -915,6 +956,41 @@ struct MoreSettingsPopover: View {
                         .accessibilityIdentifier("player.more.audio")
                     }
                 }
+            }
+
+            if let onOpenSuperRes {
+                Button(action: onOpenSuperRes) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(superResActive ? PlayerPalette.signal : .white.opacity(0.9))
+                        Text("实时 GPU 超分")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(superResActive ? PlayerPalette.signal : .white)
+                        Spacer(minLength: 6)
+                        Text(superResLabel ?? "原画")
+                            .font(.system(size: 12, weight: superResActive ? .semibold : .medium))
+                            .foregroundStyle(superResActive ? PlayerPalette.signal : .white.opacity(0.65))
+                            .padding(.horizontal, superResActive ? 8 : 0)
+                            .padding(.vertical, superResActive ? 3 : 0)
+                            .background(superResActive ? PlayerPalette.signal.opacity(0.16) : .clear, in: Capsule())
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(superResActive ? PlayerPalette.signal.opacity(0.8) : .white.opacity(0.5))
+                    }
+                    .padding(.horizontal, 12).frame(height: 46)
+                    .background(
+                        superResActive ? PlayerPalette.signalSoft : Color.white.opacity(0.09),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(superResActive ? PlayerPalette.signal.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 0.7)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(PressScale())
+                .accessibilityIdentifier("player.more.superRes")
             }
 
             if showDanmaku {
