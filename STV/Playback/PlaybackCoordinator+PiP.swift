@@ -10,6 +10,7 @@ extension PlaybackCoordinator {
 
     /// (Re)build the PiP controller when the active core's picture route changes.
     func refreshPiP() {
+        guard !isExitingOrTornDown else { return }
         let id = engine.pipIdentity
         guard id != pipIdentity else { return }
         guard !pipActive else { return }                 // never swap under a live PiP window
@@ -28,7 +29,7 @@ extension PlaybackCoordinator {
         pip = controller
         pipObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] controller, _ in
             Task { @MainActor in
-                guard self?.pip === controller else { return }
+                guard self?.isExitingOrTornDown == false, self?.pip === controller else { return }
                 self?.pipPossible = controller.isPictureInPicturePossible
                 if let self, self.continuePiP, self.wantsPlayback, self.readyIndex != nil,
                    controller.isPictureInPicturePossible, self.backgrounded {
@@ -40,6 +41,7 @@ extension PlaybackCoordinator {
     }
 
     func togglePiP() {
+        guard !isExitingOrTornDown else { return }
         guard let pip else { return }
         if pip.isPictureInPictureActive {
             continuePiP = false
@@ -59,7 +61,7 @@ extension PlaybackCoordinator {
     }
 
     func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        guard controller === pip else { return }
+        guard !isExitingOrTornDown, controller === pip else { return }
         handlePiPWillStart()
     }
 
@@ -75,7 +77,7 @@ extension PlaybackCoordinator {
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
-        guard controller === pip else { return }
+        guard !isExitingOrTornDown, controller === pip else { return }
         pipActive = false
         restoringPiP = false
         engine.setPiPActive(false)
@@ -84,7 +86,7 @@ extension PlaybackCoordinator {
     }
 
     func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        guard controller === pip else { return }
+        guard !isExitingOrTornDown, controller === pip else { return }
         if !continuePiP { pipActive = false }
     }
 
@@ -95,13 +97,14 @@ extension PlaybackCoordinator {
 
     @discardableResult
     func handlePiPRestoreUI(matchesController: Bool = true) -> Bool {
+        guard !isExitingOrTornDown else { return false }
         restoringPiP = true
         pipActive = false
         return matchesController && observer != nil
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        guard controller === pip else { return }
+        guard !isExitingOrTornDown, controller === pip else { return }
         handlePiPDidStop()
     }
 
@@ -134,15 +137,15 @@ extension PlaybackCoordinator {
     }
 
     func didEnterBackground() {
+        guard !isExitingOrTornDown else { return }
         backgrounded = true
         save(force: true)
-        LibraryStore.shared.flush()
+        LibraryStore.shared.publishAndSaveAsync()
         let allowBackgroundAudio = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
         if !pipActive && !continuePiP && pip?.isPictureInPictureActive != true && !paused {
             if allowBackgroundAudio {
                 pausedByBackground = false
-                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-                try? AVAudioSession.sharedInstance().setActive(true)
+                requestVideoAudioSession(force: true)
                 engine.setBackgroundAudioOnly(true)
                 setPrefetchPaused(true)
             } else {
@@ -157,6 +160,7 @@ extension PlaybackCoordinator {
 
     /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
     func willEnterForeground() {
+        guard !isExitingOrTornDown else { return }
         LocalHLSProxy.shared.ensureListeningAsync()
         if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
         engine.setBackgroundAudioOnly(false)
@@ -170,6 +174,7 @@ extension PlaybackCoordinator {
     }
 
     func didBecomeActive() {
+        guard !isExitingOrTornDown else { return }
         clockAnchor = nil
         LocalHLSProxy.shared.ensureListeningAsync()
         if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
@@ -215,6 +220,7 @@ extension PlaybackCoordinator {
     }
 
     func handleInterruption(_ notification: Notification) {
+        guard !isExitingOrTornDown else { return }
         guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
         if type == AVAudioSession.InterruptionType.began.rawValue {
             audioSessionActive = false

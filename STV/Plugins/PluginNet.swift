@@ -327,13 +327,13 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     /// Owning transient media route ended: stop in-flight network and release URLSession's delegate retain.
     func cancel() {
         lock.lock()
-        let already = cancelled
         cancelled = true
-        if !already {
-            session?.invalidateAndCancel()
-            directSession?.invalidateAndCancel()
-        }
+        let standard = session, direct = directSession
+        session = nil
+        directSession = nil
         lock.unlock()
+        standard?.invalidateAndCancel()
+        direct?.invalidateAndCancel()
     }
 
     /// Throws E_PERMISSION when the URL is not reachable for this plugin.

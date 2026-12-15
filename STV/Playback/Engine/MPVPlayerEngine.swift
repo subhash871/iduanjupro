@@ -7,12 +7,11 @@ import UIKit
 /// Metal-backed video host for libmpv (`vo=gpu-next` + `gpu-api=vulkan` via MoltenVK).
 /// Enables EDR/HDR output so libplacebo + libdovi can drive Dolby Vision and HDR10 natively on iOS 16+.
 final class MPVMetalLayer: CAMetalLayer {
-    // MoltenVK briefly writes 1×1 while completing an old presentation. Do not let that
-    // transient size become the drawable used by MPV.
+    // MoltenVK needs a transient 1?1 drawable to flush unpresented swapchain images.
     override var drawableSize: CGSize {
         get { super.drawableSize }
         set {
-            guard newValue.width > 1, newValue.height > 1 else { return }
+            guard newValue.width > 0, newValue.height > 0 else { return }
             super.drawableSize = newValue
         }
     }
@@ -98,12 +97,7 @@ final class MPVMetalView: UIView {
     private var pendingVideoRefit = false
     private var voNeedsInitialRefit = true
     private var refitMaskUntil: CFTimeInterval = 0
-    private static let videoQueueKey = DispatchSpecificKey<Void>()
-    private let videoQueue: DispatchQueue = {
-        let q = DispatchQueue(label: "stv.mpv.video", qos: .userInitiated)
-        q.setSpecific(key: MPVPlayerEngine.videoQueueKey, value: Void())
-        return q
-    }()
+    private let videoQueue = DispatchQueue(label: "stv.mpv.video", qos: .userInitiated)
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var suspendedForBackground = false
     private var savedVidForBackground = "auto"
@@ -131,6 +125,10 @@ final class MPVMetalView: UIView {
             var outputSize = CGSize.zero
             var srRevision = 0
             var shaderList = ""
+            var vidTrack: String = "auto"
+            var appliedDeband: Bool? = nil
+            var appliedScale: String? = nil
+            var applyingSR = false
             var pausedForCache = false, coreIdle = true, playbackStarted = false, eofReached = false, paused = true
             var seeking = false, seekTarget = 0.0, seekStartedAt: CFTimeInterval = 0
             var shuttingDown = false
@@ -235,7 +233,6 @@ final class MPVMetalView: UIView {
         resetSuperResolution()
         generation += 1
         hostView.onResize = nil
-        hostView.isHidden = true
         refitTask?.cancel()
         refitTask = nil
         suspendedForBackground = false
@@ -295,6 +292,22 @@ final class MPVMetalView: UIView {
         )
     }
 
+    @MainActor private final class BackgroundTeardown {
+        private var id: UIBackgroundTaskIdentifier = .invalid
+
+        init() {
+            id = UIApplication.shared.beginBackgroundTask(withName: "MPV video teardown") { [weak self] in
+                MainActor.assumeIsolated { self?.end() }
+            }
+        }
+
+        func end() {
+            guard id != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(id)
+            id = .invalid
+        }
+    }
+
     private func handleDidEnterBackground() {
         guard !shuttingDown, !suspendedForBackground, let handle = mpv else { return }
         refitTask?.cancel()
@@ -302,19 +315,16 @@ final class MPVMetalView: UIView {
         state.write { $0.backgroundSuspended = true }
         resetSuperResolution()
         resumeAfterBackground = mounted && !cachedPaused
-        let currentVid = getStringProperty("vid") ?? "auto"
+        let currentVid = state.read { $0.vidTrack }
         savedVidForBackground = (currentVid == "no" || currentVid.isEmpty) ? "auto" : currentVid
-        // Tear down MoltenVK/Metal VO synchronously on `videoQueue` before iOS revokes background GPU access,
-        // preventing any queued `scheduleVideoRefit` from re-enabling Metal in background (permanent black screen).
-        let teardownBlock = {
+        let task = BackgroundTeardown()
+        let state = self.state
+        videoQueue.async {
+            defer { DispatchQueue.main.async { task.end() } }
+            guard state.read({ $0.backgroundSuspended && !$0.shuttingDown }) else { return }
             var pauseFlag: Int32 = 1
             _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
             _ = mpv_set_property_string(handle, "vid", "no")
-        }
-        if DispatchQueue.getSpecific(key: Self.videoQueueKey) != nil {
-            teardownBlock()
-        } else {
-            videoQueue.sync(execute: teardownBlock)
         }
     }
 
@@ -322,7 +332,7 @@ final class MPVMetalView: UIView {
         guard !shuttingDown, let handle = mpv else { return }
         if !suspendedForBackground {
             // Defensive recovery: if `vid` ever got stuck on `"no"` while active in foreground, restore it.
-            if mounted, getStringProperty("vid") == "no" {
+            if mounted, state.read({ $0.vidTrack }) == "no" {
                 recoverVideoSurface()
             }
             return
@@ -427,6 +437,7 @@ final class MPVMetalView: UIView {
         mpv_observe_property(handle, 11, "core-idle", MPV_FORMAT_FLAG)
         mpv_observe_property(handle, 12, "osd-width", MPV_FORMAT_INT64)
         mpv_observe_property(handle, 13, "osd-height", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 14, "vid", MPV_FORMAT_STRING)
     }
 
     private func startEventLoop() {
@@ -489,7 +500,16 @@ final class MPVMetalView: UIView {
                 case MPV_EVENT_PROPERTY_CHANGE:
                     let prop = event.data.assumingMemoryBound(to: mpv_event_property.self).pointee
                     let tag = event.reply_userdata
-                    if prop.format == MPV_FORMAT_DOUBLE, let p = prop.data {
+                    if tag == 14 {
+                        // libmpv owns both pointers until the next mpv_wait_event.
+                        if prop.format == MPV_FORMAT_STRING, let data = prop.data,
+                           let ptr = data.assumingMemoryBound(to: UnsafeMutablePointer<CChar>?.self).pointee {
+                            let vid = String(cString: ptr)
+                            state.write { $0.vidTrack = vid.isEmpty ? "no" : vid }
+                        } else {
+                            state.write { $0.vidTrack = "no" }
+                        }
+                    } else if prop.format == MPV_FORMAT_DOUBLE, let p = prop.data {
                         Self.storeDouble(tag, p.assumingMemoryBound(to: Double.self).pointee, in: state)
                     } else if prop.format == MPV_FORMAT_FLAG, let p = prop.data {
                         let val = p.assumingMemoryBound(to: Int32.self).pointee != 0
@@ -765,7 +785,7 @@ final class MPVMetalView: UIView {
                 $0.awaitingStartFile = true
                 $0.minEntryID = max($0.minEntryID, max($0.activeEntryID, prevPlaylistID))
             }
-            let rc = self.command(["loadfile", target, "replace"])
+            let rc = Self.runCommand(handle, ["loadfile", target, "replace"])
             if rc < 0, let pending = self.loadContinuation {
                 self.loadContinuation = nil
                 self.state.write {
@@ -792,16 +812,16 @@ final class MPVMetalView: UIView {
 
     @discardableResult private func command(_ args: [String]) -> Int32 {
         guard let handle = mpv else { return -1 }
-        return Self.runCommand(handle, args)
+        return Self.runCommand(handle, args, asynchronous: true)
     }
 
-    @discardableResult nonisolated private static func runCommand(_ handle: OpaquePointer, _ args: [String]) -> Int32 {
+    @discardableResult nonisolated private static func runCommand(_ handle: OpaquePointer, _ args: [String], asynchronous: Bool = false) -> Int32 {
         var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cArgs.append(nil)
         defer { cArgs.forEach { if let p = $0 { free(p) } } }
         var constArgs: [UnsafePointer<CChar>?] = cArgs.map { UnsafePointer($0) }
         return constArgs.withUnsafeMutableBufferPointer { buf in
-            mpv_command(handle, buf.baseAddress)
+            asynchronous ? mpv_command_async(handle, 0, buf.baseAddress) : mpv_command(handle, buf.baseAddress)
         }
     }
 
@@ -815,12 +835,11 @@ final class MPVMetalView: UIView {
             return
         }
         // If at EOF, seek to 0 before resuming.
-        var eof: Int32 = 0
-        if mpv_get_property(handle, "eof-reached", MPV_FORMAT_FLAG, &eof) >= 0, eof != 0 {
+        if state.read({ $0.eofReached }) {
             command(["seek", "0", "absolute"])
         }
         var flag: Int32 = 0
-        _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+        _ = mpv_set_property_async(handle, 0, "pause", MPV_FORMAT_FLAG, &flag)
         state.write { $0.paused = false; $0.eofReached = false }
     }
 
@@ -828,14 +847,14 @@ final class MPVMetalView: UIView {
         guard let handle = mpv else { return }
         resumeAfterBackground = false
         var flag: Int32 = 1
-        _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+        _ = mpv_set_property_async(handle, 0, "pause", MPV_FORMAT_FLAG, &flag)
         cachedPaused = true
     }
 
     func setRate(_ rate: Double) {
         guard let handle = mpv else { return }
         var speed = max(0.25, min(rate, maxRate))
-        _ = mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speed)
+        _ = mpv_set_property_async(handle, 0, "speed", MPV_FORMAT_DOUBLE, &speed)
     }
 
     func seek(to seconds: Double) async {
@@ -875,18 +894,17 @@ final class MPVMetalView: UIView {
             cont.resume(throwing: CancellationError())
         }
         command(["stop"])
-        if wasSuspended, UIApplication.shared.applicationState != .background, let handle = mpv {
-            _ = mpv_set_property_string(handle, "vid", "auto")
+        if wasSuspended, UIApplication.shared.applicationState != .background {
+            command(["set", "vid", "auto"])
         }
     }
 
     private func drawableNeedsRefit() -> Bool {
         let target = hostView.currentDrawableSize
         guard target.width > 1, target.height > 1 else { return false }
-        guard let osdW = getIntProperty("osd-width"), let osdH = getIntProperty("osd-height"), osdW > 0, osdH > 0 else {
-            return true
-        }
-        return abs(CGFloat(osdW) - target.width) > 2 || abs(CGFloat(osdH) - target.height) > 2
+        let osd = state.read { $0.outputSize }
+        guard osd.width > 0, osd.height > 0 else { return true }
+        return abs(osd.width - target.width) > 2 || abs(osd.height - target.height) > 2
     }
 
     /// MPVKit's MoltenVK context reads the Metal drawable size when the video output is built.
@@ -914,7 +932,7 @@ final class MPVMetalView: UIView {
             if wasPlaying {
                 self.refitMaskUntil = CACurrentMediaTime() + 1.2
             }
-            let activeVid = self.getStringProperty("vid") ?? "auto"
+            let activeVid = self.state.read { $0.vidTrack }
             self.videoQueue.async { [weak self] in
                 guard let self, !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
                 _ = mpv_set_property_string(handle, "vid", "no")
@@ -930,7 +948,7 @@ final class MPVMetalView: UIView {
             v.accepting && v.playbackStarted && !v.paused && !v.pausedForCache && !v.coreIdle && !v.eofReached
         }
         guard active else { return true }
-        if getStringProperty("vid") == "no" { return false }
+        if state.read({ $0.vidTrack }) == "no" { return false }
         if cachedSize.width <= 0 || !hostView.hasValidDrawableSize { return false }
         return true
     }
@@ -961,9 +979,7 @@ final class MPVMetalView: UIView {
     #if DEBUG
     var debugSeekCount: Int { state.read { $0.seekCount } }
     var debugPausedForCacheTransitions: Int { state.read { $0.pausedForCacheTransitions } }
-    var debugOutputSize: CGSize {
-        CGSize(width: getIntProperty("osd-width") ?? 0, height: getIntProperty("osd-height") ?? 0)
-    }
+    var debugOutputSize: CGSize { state.read { $0.outputSize } }
     #endif
     var isSeeking: Bool {
         let now = CACurrentMediaTime()
@@ -991,20 +1007,30 @@ final class MPVMetalView: UIView {
     var muted: Bool {
         get { isMuted }
         set {
-            guard newValue != isMuted, let handle = mpv else { return }
+            guard newValue != isMuted, !shuttingDown, let handle = mpv else { return }
             isMuted = newValue
-            var flag: Int32 = newValue ? 1 : 0
-            _ = mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &flag)
+            let state = self.state
+            videoQueue.async {
+                guard !state.read({ $0.shuttingDown }) else { return }
+                var flag: Int32 = newValue ? 1 : 0
+                _ = mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &flag)
+            }
         }
     }
 
     var fill: Bool = false {
         didSet {
+            guard fill != oldValue else { return }
             hostView.setFill(fill)
-            if fill != oldValue { refreshSuperResolution() }
-            guard let handle = mpv else { return }
-            var panscan: Double = fill ? 1.0 : 0.0
-            _ = mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
+            refreshSuperResolution()
+            guard !shuttingDown, let handle = mpv else { return }
+            let state = self.state
+            let fill = self.fill
+            videoQueue.async {
+                guard !state.read({ $0.shuttingDown }) else { return }
+                var panscan: Double = fill ? 1.0 : 0.0
+                _ = mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
+            }
         }
     }
 
@@ -1048,6 +1074,13 @@ final class MPVMetalView: UIView {
             v.srRevision &+= 1
             return (v.srRevision, v.size, v.outputSize)
         }
+        // Invalidate queued enables even on the off fast path. A write already
+        // in progress needs a reset behind it on the serial video queue.
+        if activeSRConfig.preset == .off,
+           state.read({ !$0.applyingSR && $0.shaderList.isEmpty && $0.appliedDeband == nil && $0.appliedScale == nil }) {
+            cachedSRStats = VideoSRRuntimeStats()
+            return
+        }
         let output = hostView.hasValidDrawableSize ? hostView.currentDrawableSize : osd
         let config = activeSRConfig
         let hdr = detectedHDR
@@ -1064,7 +1097,12 @@ final class MPVMetalView: UIView {
                 for: config, sourceSize: source, drawableSize: output, isHDR: hdr, thermalState: thermal
             ) : []
             let shaderList = VideoSRShaderManager.gpuNextShaderListValue(for: urls)
-            guard state.read({ !$0.shuttingDown && !$0.backgroundSuspended && $0.srRevision == revision }) else { return }
+            guard state.write({ v in
+                guard !v.shuttingDown, !v.backgroundSuspended, v.srRevision == revision else { return false }
+                v.applyingSR = true
+                return true
+            }) else { return }
+            defer { state.write { $0.applyingSR = false } }
             let previous = state.read { $0.shaderList }
             var active = !shaderList.isEmpty
             if shaderList != previous {
@@ -1083,9 +1121,19 @@ final class MPVMetalView: UIView {
             }
             // Power changes can affect scaling even when both shader lists are empty.
             let cleanup = urls.contains { $0.lastPathComponent.hasPrefix("Deband_Deblock") }
-            let deband = active && config.debandEnabled && !cleanup && thermal == .nominal
-            _ = mpv_set_property_string(handle, "deband", deband ? "yes" : "no")
-            _ = mpv_set_property_string(handle, "scale", active || thermal != .nominal ? "bilinear" : "spline36")
+            let off = config.preset == .off
+            let deband = !off && active && config.debandEnabled && !cleanup && thermal == .nominal
+            // Restore the same defaults used when configuring the handle.
+            let targetScale = !off && (active || thermal != .nominal) ? "bilinear" : "spline36"
+            let (oldDeband, oldScale) = state.read { ($0.appliedDeband, $0.appliedScale) }
+            if deband == oldDeband || (off && oldDeband == nil) ||
+                mpv_set_property_string(handle, "deband", deband ? "yes" : "no") >= 0 {
+                state.write { $0.appliedDeband = off ? nil : deband }
+            }
+            if targetScale == oldScale || (off && oldScale == nil) ||
+                mpv_set_property_string(handle, "scale", targetScale) >= 0 {
+                state.write { $0.appliedScale = off ? nil : targetScale }
+            }
             var stats = VideoSRRuntimeStats()
             stats.activePreset = active ? decision.effectivePreset : .off
             stats.isActiveOnCurrentFrame = active
@@ -1162,7 +1210,7 @@ final class MPVMetalView: UIView {
     func selectAudio(_ id: Int) {
         guard let handle = mpv else { return }
         var val = Int64(id)
-        _ = mpv_set_property(handle, "aid", MPV_FORMAT_INT64, &val)
+        _ = mpv_set_property_async(handle, 0, "aid", MPV_FORMAT_INT64, &val)
         cachedAudioID = id
     }
 
@@ -1170,10 +1218,10 @@ final class MPVMetalView: UIView {
         guard let handle = mpv else { return }
         if let id {
             var val = Int64(id)
-            _ = mpv_set_property(handle, "sid", MPV_FORMAT_INT64, &val)
+            _ = mpv_set_property_async(handle, 0, "sid", MPV_FORMAT_INT64, &val)
             cachedSubtitleID = id
         } else {
-            _ = mpv_set_property_string(handle, "sid", "no")
+            command(["set", "sid", "no"])
             cachedSubtitleID = nil
         }
     }
@@ -1244,8 +1292,7 @@ final class MPVMetalView: UIView {
     func makePiPController() -> AVPictureInPictureController? { nil }
     func setPiPActive(_ active: Bool) {}
     func setBackgroundAudioOnly(_ enabled: Bool) {
-        guard let handle = mpv else { return }
-        _ = mpv_set_property_string(handle, "vid", enabled ? "no" : "auto")
+        command(["set", "vid", enabled ? "no" : "auto"])
     }
 
     var routeLabel: String {

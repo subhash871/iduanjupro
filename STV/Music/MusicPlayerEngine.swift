@@ -435,10 +435,11 @@ final class MusicPlayerEngine: ObservableObject {
                     player.volume = Float(next) / 30.0
                 }
                 if next == 0 {
+                    AppAudioArbiter.shared.cancelDeferredResume()
                     pauseImmediate()
                     player.volume = 1.0
                     sleepRemainingSec = nil
-                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    deactivateMusicAudioSession()
                     return
                 }
             }
@@ -825,6 +826,7 @@ final class MusicPlayerEngine: ObservableObject {
     }
 
     private func fadeOutAndPause() {
+        Self.advanceSessionGeneration()
         fadeTask?.cancel()
         guard isPlaying else { return }
         fadeTask = Task {
@@ -860,20 +862,52 @@ final class MusicPlayerEngine: ObservableObject {
     }
 
     private func pauseImmediate() {
+        Self.advanceSessionGeneration()
         player.pause()
         isPlaying = false
         updateLockScreenInfo()
     }
 
+    private static let audioSessionQueue = DispatchQueue(label: "stv.music.audioSession", qos: .userInitiated)
+    private static let sessionLock = NSLock()
+    private nonisolated(unsafe) static var sessionGeneration: UInt64 = 0
+
+    // The lock protects only the counter. Never hold it across audio session IPC.
+    @discardableResult
+    private nonisolated static func advanceSessionGeneration() -> UInt64 {
+        sessionLock.withLock {
+            sessionGeneration &+= 1
+            return sessionGeneration
+        }
+    }
+
+    private nonisolated static func ownsSession(_ generation: UInt64) -> Bool {
+        sessionLock.withLock { sessionGeneration == generation } && AppAudioArbiter.currentOwnerSnapshot == .music
+    }
+
     private func activateMusicAudioSession() {
-        let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playback, mode: .default)
-        try? s.setActive(true)
+        let generation = Self.advanceSessionGeneration()
+        Self.audioSessionQueue.async {
+            guard Self.ownsSession(generation) else { return }
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            guard Self.ownsSession(generation) else { return }
+            try? session.setActive(true)
+        }
+    }
+
+    private func deactivateMusicAudioSession() {
+        let generation = Self.advanceSessionGeneration()
+        Self.audioSessionQueue.async {
+            guard Self.ownsSession(generation) else { return }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func handleSystemInterruption(typeRaw: UInt, optionsRaw: UInt) {
         guard AppAudioArbiter.shared.activeOwner == .music else { return }
         if typeRaw == AVAudioSession.InterruptionType.began.rawValue {
+            AppAudioArbiter.shared.cancelDeferredResume()
             pauseImmediate()
         } else if typeRaw == AVAudioSession.InterruptionType.ended.rawValue {
             let opts = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)

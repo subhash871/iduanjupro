@@ -83,7 +83,8 @@ struct PlayerLayerView: UIViewRepresentable {
     }
 
     private func mount(in container: PlayerRenderHost) {
-        coordinator.fill = fill
+        guard !coordinator.isExitingOrTornDown else { return }
+        if coordinator.fill != fill { coordinator.fill = fill }
         let surface = coordinator.engine.surface
         surface.isHidden = false
         surface.alpha = 1

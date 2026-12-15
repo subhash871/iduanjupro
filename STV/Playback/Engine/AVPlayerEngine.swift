@@ -54,9 +54,8 @@ import UIKit
     init() {
         view.backgroundColor = .black
         view.isUserInteractionEnabled = false
-        view.playerLayer.player = player
+        attachPlayer()
         view.playerLayer.videoGravity = .resizeAspect
-        transport.bind(player)
         transport.onRequest = { [weak self] playing in
             // Only forward native AVKit Picture-in-Picture overlay button commands; during inline playback
             // lock-screen / headset controls route through `MPRemoteCommandCenter`, so delayed `FigPlayer`
@@ -71,6 +70,11 @@ import UIKit
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.recoverVideoSurface() }
         }
+    }
+
+    private func attachPlayer() {
+        if view.playerLayer.player !== player { view.playerLayer.player = player }
+        transport.bind(player)
     }
 
     private var powerConstrained: Bool {
@@ -110,6 +114,7 @@ import UIKit
         generation += 1
         let gen = generation
         transport.acceptingRequests = false
+        attachPlayer()
         transport.expectPaused(true)
         transport.suppress(for: 0.5)
         statusObservation = nil
@@ -265,6 +270,7 @@ import UIKit
     }
 
     func stop() {
+        transport.bind(nil)
         for token in powerObservers { NotificationCenter.default.removeObserver(token) }
         powerObservers.removeAll()
         seekingCount = 0
@@ -276,13 +282,19 @@ import UIKit
         cancelReadyWait()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
-        guard let item = player.currentItem else { return }
+        let item = player.currentItem
+        if let item, item.videoComposition != nil { item.videoComposition = nil }
+        view.playerLayer.player = nil
+        guard let item else { return }
         item.cancelPendingSeeks()
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
 
-    var currentTime: Double { player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0 }
+    var currentTime: Double {
+        let s = player.currentTime().seconds
+        return s.isFinite ? s : 0
+    }
     var duration: Double {
         guard let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 else { return 0 }
         return d
@@ -340,13 +352,13 @@ import UIKit
         return true
     }
     func recoverVideoSurface() {
-        guard !isPiPActive, pipController?.isPictureInPictureActive != true else { return }
+        guard player.currentItem != nil, !isPiPActive, pipController?.isPictureInPictureActive != true else { return }
         view.isHidden = false
         view.alpha = 1
         // Re-binding AVPlayerLayer.player forces CoreMedia's FigVideoLayer compositor to re-attach after
         // Control Center / background / PiP / media-server hiccups without disrupting audio playback.
         view.playerLayer.player = nil
-        view.playerLayer.player = player
+        attachPlayer()
         view.playerLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
         view.setNeedsLayout()
         if let item = player.currentItem, item.status == .readyToPlay {

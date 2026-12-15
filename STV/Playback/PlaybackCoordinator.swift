@@ -3,6 +3,7 @@ import AVKit
 import MediaPlayer
 import Combine
 import UIKit
+import os
 
 /// Drives every player in the app (short drama, long video, TVBox 点播 / 直播, video books): one playback core at a time
 /// (picked per media, the other one as fallback: see `PlayerEngineSettings.order`), per-episode prepared sources,
@@ -296,6 +297,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var tasks: [Int: Task<Source, Error>] = [:]
     var observer: Any?
     var endObserver: NSObjectProtocol?
+    private static let exitLog = Logger(subsystem: "com.iduanju.stv", category: "ExitTrace")
+    private(set) var exiting = false
+    var isExitingOrTornDown: Bool { exiting || teardownCompleted }
     var teardownCompleted = false
     var lastSave = Date.distantPast
     var activation = UUID()
@@ -373,6 +377,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func start() {
         guard observer == nil else { return }
         teardownCompleted = false
+        exiting = false
+        bindSRStats(engine)
         // Do not create MPNowPlayingSession for AVPlayer: on iOS 16.1 its deallocation leaves
         // a stale KVO observance on the player, which can trap in AVPlayer's later rate callback.
         // Shared remote commands and MPNowPlayingInfoCenter.default() serve both engines.
@@ -402,7 +408,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     func startTimer() {
-        guard !teardownCompleted else { return }
+        guard !isExitingOrTornDown else { return }
         let interval: TimeInterval
         if seekHold != nil || seekTask != nil {
             interval = 0.25
@@ -466,15 +472,20 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             self?.setPaused(true)
         })
         AppAudioArbiter.shared.claim(.video)
-        guard !audioSessionActive else { return }
+        requestVideoAudioSession()
+    }
+
+    func requestVideoAudioSession(force: Bool = false) {
+        guard !isExitingOrTornDown, force || !audioSessionActive else { return }
         audioSessionActive = true
         let gen = Self.updateAudioSessionIntent(active: true)
         Self.audioSessionQueue.async {
             let snap = Self.audioSessionSnapshot()
-            guard snap.gen == gen, snap.wantActive else { return }
+            guard snap.gen == gen, snap.wantActive, AppAudioArbiter.currentOwnerSnapshot == .video else { return }
             do {
                 let session = AVAudioSession.sharedInstance()
                 try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                guard Self.audioSessionSnapshot().gen == gen, AppAudioArbiter.currentOwnerSnapshot == .video else { return }
                 try session.setActive(true)
             } catch {
                 // Best-effort; playback still works without background continuity.
@@ -482,9 +493,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
     }
 
-    func teardown() {
-        guard !teardownCompleted else { return }
-        teardownCompleted = true
+    // Quiesce playback before dismissal. Leave engine and system cleanup for the next turn.
+    func prepareForImmediateExit() {
+        guard !exiting && !teardownCompleted else { return }
+        exiting = true
         activation = UUID()
         seekTask?.cancel()
         seekTask = nil
@@ -496,9 +508,37 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         sleepTimerTask = nil
         mediaPrefetchTask?.cancel()
         mediaPrefetchTask = nil
-        if sleepMode != 0 { sleepMode = 0 }
+        tasks.values.forEach { $0.cancel() }
+        tasks.removeAll()
+        pauseTimer()
         onSleepTriggered = nil
+        engine.onPlaybackRequested = nil
+        disconnectSRStats()
+        pendingSRNotice = nil
         save(force: true)
+        LibraryStore.shared.publishAndSaveAsync()
+        releasePrefetchTokens()
+        Self.exitLog.notice("EXIT_PHASE1_DONE engine=\(self.engineKind.rawValue, privacy: .public) sr=\(self.srConfig.preset.rawValue, privacy: .public) container=\(String(describing: self.openedContainer), privacy: .public)")
+    }
+
+    private func disconnectSRStats() {
+        engine.onSRStatsChange = nil
+        av.onSRStatsChange = nil
+        mpvInstance?.onSRStatsChange = nil
+    }
+
+    private func releasePrefetchTokens() {
+        prefetchTokens.values.forEach { LocalHLSProxy.shared.release($0) }
+        prefetchTokens.removeAll()
+    }
+
+    func teardown() {
+        guard !teardownCompleted else { return }
+        prepareForImmediateExit()
+        teardownCompleted = true
+        releasePrefetchTokens()
+        disconnectSRStats()
+        if sleepMode != 0 { sleepMode = 0 }
         pip?.delegate = nil
         pipObservation = nil
         statusObservation = nil
@@ -507,13 +547,17 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         endObserver = nil
         audioObservers.forEach(NotificationCenter.default.removeObserver)
         audioObservers.removeAll()
-        timer?.invalidate(); timer = nil
         observer = nil
         engine.onPlaybackRequested = nil
         suppliedEngine?.stop()
+        Self.exitLog.debug("EXIT_BEGIN av.stop")
         av.stop()
+        Self.exitLog.debug("EXIT_END av.stop")
+        Self.exitLog.debug("EXIT_BEGIN mpv.shutdown")
         mpvInstance?.shutdown()
         mpvInstance = nil
+        Self.exitLog.debug("EXIT_END mpv.shutdown")
+        Self.exitLog.debug("EXIT_BEGIN remoteCommands")
         if sharedCommandsRegistered {
             let c = MPRemoteCommandCenter.shared()
             [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand].forEach { $0.removeTarget(self) }
@@ -522,6 +566,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             }
         }
+        Self.exitLog.debug("EXIT_END remoteCommands")
+        Self.exitLog.debug("EXIT_BEGIN pip")
         if pip?.isPictureInPictureActive == true {
             pip?.stopPictureInPicture()
         }
@@ -529,6 +575,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipIdentity = nil
         if pipActive { pipActive = false }
         if pipPossible { pipPossible = false }
+        Self.exitLog.debug("EXIT_END pip")
         if readyIndex != nil { readyIndex = nil }
         openedSource = nil
         openedContainer = .unknown
@@ -540,16 +587,14 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         if interrupted { interrupted = false }
         recoverInterruptedTransport = false
         continuePiP = false
-        tasks.values.forEach { $0.cancel() }
-        tasks.removeAll()
-        prefetchTokens.values.forEach { LocalHLSProxy.shared.release($0) }
-        prefetchTokens.removeAll()
         prepared.removeAll()
         if !firstFrames.isEmpty { firstFrames.removeAll() }
+        Self.exitLog.debug("EXIT_BEGIN thumbnails")
         thumbnails.attach(nil)
+        Self.exitLog.debug("EXIT_END thumbnails")
         if telemetry.prebuffer != nil { telemetry.prebuffer = nil }
         externalSubtitles.clear()
-        LibraryStore.shared.publishAndSaveAsync()
+        Self.exitLog.debug("EXIT_BEGIN audioRelease")
         let removedOwner = Self.activeAudioOwners.remove(ObjectIdentifier(self)) != nil
         if removedOwner && Self.activeAudioOwners.isEmpty {
             AppAudioArbiter.shared.release(.video)
@@ -567,6 +612,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 }
             }
         }
+        Self.exitLog.debug("EXIT_END audioRelease")
     }
 
     var episodes: [HGEpisode] {

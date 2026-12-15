@@ -114,6 +114,11 @@ final class PrefetchStore: @unchecked Sendable {
     private let fm = FileManager.default
     private let lock = NSLock()
 
+    // Route IDs are single-use. Retain the most recent revocations across late writes.
+    private var removedTokens: Set<String> = []
+    private var removalOrder: [String] = []
+    private var oldestRemoval = 0
+
     // Keep RAM hits independent of file I/O. The access index also lets trim honor
     // recent reads without touching the filesystem for each hit.
     private let ramCache = NSCache<NSString, NSData>()
@@ -197,7 +202,7 @@ final class PrefetchStore: @unchecked Sendable {
 
     func put(_ token: String, _ key: String, _ data: Data) {
         lock.lock(); defer { lock.unlock() }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !removedTokens.contains(token) else { return }
         let dir = root.appendingPathComponent(token)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         guard (try? data.write(to: file(token, key), options: .atomic)) != nil else { return }
@@ -206,6 +211,15 @@ final class PrefetchStore: @unchecked Sendable {
 
     func remove(_ token: String) {
         lock.lock(); defer { lock.unlock() }
+        if removedTokens.insert(token).inserted {
+            if removalOrder.count < 4096 {
+                removalOrder.append(token)
+            } else {
+                removedTokens.remove(removalOrder[oldestRemoval])
+                removalOrder[oldestRemoval] = token
+                oldestRemoval = (oldestRemoval + 1) % removalOrder.count
+            }
+        }
         ramLock.withLock {
             if let entries = accesses.removeValue(forKey: token) {
                 for key in entries.keys { ramCache.removeObject(forKey: "\(token)/\(key)" as NSString) }
@@ -235,28 +249,35 @@ final class PrefetchStore: @unchecked Sendable {
 
     /// Least-recently-used files go first until the total is under `cap`. Returns bytes removed.
     @discardableResult func trim(to cap: Int64) -> Int64 {
-        lock.lock(); defer { lock.unlock() }
+        // Scan and sort without blocking cache reads or atomic writes.
+        let scanStart = Date()
         var all = files()
         var total = all.reduce(0) { $0 + $1.size }
         guard total > cap else { return 0 }
-        ramLock.withLock {
-            for i in all.indices {
-                let url = all[i].url
-                if let touched = accesses[url.deletingLastPathComponent().lastPathComponent]?[url.lastPathComponent] {
-                    all[i].date = touched
-                }
+        let recent = ramLock.withLock { accesses }
+        for i in all.indices {
+            let url = all[i].url
+            if let touched = recent[url.deletingLastPathComponent().lastPathComponent]?[url.lastPathComponent] {
+                all[i].date = touched
             }
         }
         all.sort { $0.date < $1.date }
         var removed: Int64 = 0
         for f in all where total > cap {
-            guard (try? fm.removeItem(at: f.url)) != nil else { continue }
             let token = f.url.deletingLastPathComponent().lastPathComponent, key = f.url.lastPathComponent
-            ramLock.withLock {
-                accesses[token]?[key] = nil
-                ramCache.removeObject(forKey: "\(token)/\(key)" as NSString)
+            lock.withLock {
+                // A concurrent put may have replaced the scanned entry.
+                let touched = ramLock.withLock { accesses[token]?[key] }
+                guard (touched ?? .distantPast) <= scanStart,
+                      let attrs = try? fm.attributesOfItem(atPath: f.url.path),
+                      let modified = attrs[.modificationDate] as? Date, modified <= scanStart,
+                      (try? fm.removeItem(at: f.url)) != nil else { return }
+                ramLock.withLock {
+                    accesses[token]?[key] = nil
+                    ramCache.removeObject(forKey: "\(token)/\(key)" as NSString)
+                }
+                total -= f.size; removed += f.size
             }
-            total -= f.size; removed += f.size
         }
         return removed
     }
@@ -268,7 +289,7 @@ final class PrefetchStore: @unchecked Sendable {
         let due = Date().timeIntervalSince(lastTrim) > interval
         if due { lastTrim = Date() }
         lock.unlock()
-        if due { trim(to: cap) }
+        if due { trimLater(to: cap) }
     }
 
     nonisolated(unsafe) private static var freeSample: (at: Date, bytes: Int64)?
@@ -327,7 +348,10 @@ final class Prefetcher: @unchecked Sendable {
     /// Units that failed twice are skipped (no hot retry loop on a dead CDN node).
     private var failures: [Int: Int] = [:]
     private var lowStorage = false
-    var fetchedBytes: Int { lock.withLock { sizes.values.reduce(0, +) } }
+    private let prefetchQueue = DispatchQueue(label: "stv.prefetch.playhead", qos: .utility)
+    private let statusLock = NSLock()
+    private var snapshot = (bytes: 0, until: 0.0, total: 0, lowStorage: false)
+    var fetchedBytes: Int { status().total }
     var cacheHits = 0
 
     init(token: String, budget: Int, headers: [String: String], store: PrefetchStore = .shared,
@@ -336,66 +360,91 @@ final class Prefetcher: @unchecked Sendable {
         self.token = token; self.budget = budget; self.headers = headers; self.store = store; self.open = open; self.fetch = fetch
     }
 
-    // Called under lock. Invalidate identities before cancellation can wake a waiter.
-    private func cancelAllLocked() {
+    // Invalidate identities before cancellation can wake a waiter. Never cancel under lock.
+    private struct PendingCancellation {
+        var tasks: [Task<Data, Error>] = []
+        var feeds: [SegmentFeed] = []
+
+        func cancel(unreadOnly: Bool = false) {
+            tasks.forEach { $0.cancel() }
+            for feed in feeds {
+                if unreadOnly { feed.cancelIfUnread() } else { feed.cancel() }
+            }
+        }
+    }
+
+    private func detachAllLocked() -> PendingCancellation {
         generation &+= 1
-        inFlight.values.forEach { $0.task.cancel() }
+        let pending = PendingCancellation(tasks: inFlight.values.map { $0.task } + Array(writers.values),
+                                          feeds: Array(feeds.values))
         inFlight.removeAll()
-        writers.values.forEach { $0.cancel() }
         writers.removeAll()
-        feeds.values.forEach { $0.cancel() }
         feeds.removeAll()
+        return pending
     }
 
     func setUnits(_ new: [PrefetchUnit]) {
-        lock.withLock {
-            guard !stopped, new != units else { return }
-            cancelAllLocked()
+        let pending = lock.withLock { () -> PendingCancellation? in
+            guard !stopped, new != units else { return nil }
+            let old = detachAllLocked()
             units = new
             index = Dictionary(new.enumerated().map { ($1.key, $0) }, uniquingKeysWith: { a, _ in a })
             start = 0
             failures.removeAll()
             sizes.removeAll()
+            publishStatusLocked()
+            return old
         }
+        pending?.cancel()
         pump()
+    }
+
+    private func detachSpeculationLocked(before limit: Int) -> PendingCancellation {
+        var pending = PendingCancellation()
+        for (i, worker) in inFlight where i < limit {
+            pending.tasks.append(worker.task)
+            inFlight[i] = nil
+            if let feed = feeds[units[i].key] { pending.feeds.append(feed) }
+        }
+        return pending
     }
 
     func setPosition(_ seconds: Double) {
-        lock.lock()
-        let s = PrefetchPlanner.startIndex(units, time: seconds)
-        let changed = s != start
-        start = s
-        if changed { // seek: drop downloads that are now behind the playhead
-            for (i, t) in inFlight where i < s {
-                t.task.cancel(); inFlight[i] = nil
-                if units.indices.contains(i) { feeds[units[i].key]?.cancelIfUnread() }
+        prefetchQueue.async { [weak self] in
+            guard let self else { return }
+            let pending = self.lock.withLock { () -> PendingCancellation? in
+                guard !self.stopped else { return nil }
+                let next = PrefetchPlanner.startIndex(self.units, time: seconds)
+                guard next != self.start else { return nil }
+                self.start = next
+                self.publishStatusLocked()
+                return self.detachSpeculationLocked(before: next)
             }
+            pending?.cancel(unreadOnly: true)
+            self.pump()
         }
-        lock.unlock()
-        pump()
     }
 
     func setPaused(_ value: Bool) {
-        lock.lock()
-        guard paused != value else { lock.unlock(); return }
-        paused = value
-        if value {
-            for (i, t) in inFlight {
-                t.task.cancel(); inFlight[i] = nil
-                if units.indices.contains(i) { feeds[units[i].key]?.cancelIfUnread() }
+        prefetchQueue.async { [weak self] in
+            guard let self else { return }
+            let pending = self.lock.withLock { () -> PendingCancellation? in
+                guard !self.stopped, self.paused != value else { return nil }
+                self.paused = value
+                return value ? self.detachSpeculationLocked(before: .max) : PendingCancellation()
             }
-            lock.unlock()
-            return
+            guard let pending else { return }
+            pending.cancel(unreadOnly: true)
+            if !value { self.pump() }
         }
-        lock.unlock()
-        pump()
     }
 
     func stop() {
-        lock.withLock {
+        let pending = lock.withLock {
             stopped = true
-            cancelAllLocked()
+            return detachAllLocked()
         }
+        pending.cancel()
     }
 
     /// Evicts a failed in-flight feed immediately so a retry opens a fresh upstream request instead of re-joining it.
@@ -434,8 +483,12 @@ final class Prefetcher: @unchecked Sendable {
             try self.lock.withLock {
                 guard !self.stopped, self.generation == epoch, self.writers[id] != nil,
                       !Task.isCancelled, feed == nil || self.feeds[key] === feed else { throw CancellationError() }
-                self.store.put(self.token, key, data)
-                if let i = self.index[key] { self.sizes[i] = data.count }
+            }
+            self.store.put(self.token, key, data)
+            try self.lock.withLock {
+                guard !self.stopped, self.generation == epoch, self.writers[id] != nil,
+                      !Task.isCancelled, feed == nil || self.feeds[key] === feed else { throw CancellationError() }
+                if let i = self.index[key] { self.recordSizeLocked(data.count, at: i) }
             }
             return data
         }
@@ -452,12 +505,20 @@ final class Prefetcher: @unchecked Sendable {
         if current { pump() }
     }
 
+    private func recordSizeLocked(_ size: Int, at i: Int) {
+        guard sizes[i] != size else { return }
+        sizes[i] = size
+        publishStatusLocked()
+    }
+
+    private func publishStatusLocked() {
+        let s = PrefetchPlanner.status(units, start: start, sizes: sizes)
+        let total = sizes.values.reduce(0, +)
+        statusLock.withLock { snapshot = (s.bytes, s.until, total, lowStorage) }
+    }
+
     func status() -> (bytes: Int, until: Double, total: Int, lowStorage: Bool) {
-        lock.withLock {
-            if lowStorage && PrefetchStore.recentFreeSpace() >= BufferSettings.lowStorage { lowStorage = false }
-            let s = PrefetchPlanner.status(units, start: start, sizes: sizes)
-            return (s.bytes, s.until, sizes.values.reduce(0, +), lowStorage)
-        }
+        statusLock.withLock { snapshot }
     }
 
     func cached(_ key: String) -> Data? {
@@ -465,7 +526,7 @@ final class Prefetcher: @unchecked Sendable {
         guard let d = store.get(token, key) else { return nil }
         return lock.withLock {
             guard !stopped, generation == epoch else { return nil }
-            if let i = index[key] { sizes[i] = d.count }
+            if let i = index[key] { recordSizeLocked(d.count, at: i) }
             cacheHits += 1
             return d
         }
@@ -492,10 +553,11 @@ final class Prefetcher: @unchecked Sendable {
         lock.lock()
         guard !stopped, !paused, budget > 0, !units.isEmpty else { lock.unlock(); return }
         if PrefetchStore.recentFreeSpace() < BufferSettings.lowStorage {
-            lowStorage = true; lock.unlock()
+            if !lowStorage { lowStorage = true; publishStatusLocked() }
+            lock.unlock()
             store.trimLater(to: 0); return
         }
-        lowStorage = false
+        if lowStorage { lowStorage = false; publishStatusLocked() }
         let known = sizes.values
         let estimate = known.isEmpty ? 1_500_000 : known.reduce(0, +) / known.count
         let picks = PrefetchPlanner.next(start: start, count: units.count, sizes: sizes, inFlight: Set(inFlight.keys),
@@ -528,8 +590,12 @@ final class Prefetcher: @unchecked Sendable {
                 try self.lock.withLock {
                     guard !self.stopped, self.generation == epoch, self.inFlight[i]?.id == id,
                           !Task.isCancelled else { throw CancellationError() }
-                    if needsWrite { store.put(token, u.key, data) }
-                    self.sizes[i] = data.count
+                }
+                if needsWrite { store.put(token, u.key, data) }
+                try self.lock.withLock {
+                    guard !self.stopped, self.generation == epoch, self.inFlight[i]?.id == id,
+                          !Task.isCancelled else { throw CancellationError() }
+                    self.recordSizeLocked(data.count, at: i)
                 }
                 ok = true
                 return data

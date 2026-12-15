@@ -77,6 +77,8 @@ struct PlayerScreen: View {
     /// Running double-tap seek (+10/+20/… s) and which side it is on; drives the side bubble.
     @State private var seekRun: (total: Int, at: Date)?
     @State private var isExiting = false
+    @State private var statusBarReleased = false
+    @State private var portraitRestored = false
     @Environment(\.verticalSizeClass) private var vClass
     @Environment(\.layoutMetrics) private var layoutMetrics
     @Environment(\.scenePhase) private var scenePhase
@@ -349,11 +351,13 @@ struct PlayerScreen: View {
         .task {
             // Portrait videos lock auto-rotation to portrait on phones so tilting the phone never
             // flips vertical short dramas sideways; landscape videos unlock sensor rotation.
+            guard !isExiting else { return }
             if isPortraitVideo { OrientationGate.lockPortrait() } else { OrientationGate.unlock() }
             co.start()
             if co.current == nil { await load() }
         }
         .compatOnChange(of: isPortraitVideo) { portrait in
+            guard !isExiting else { return }
             if portrait {
                 if !landscape { OrientationGate.lockPortrait() }
             } else {
@@ -373,6 +377,7 @@ struct PlayerScreen: View {
             co.willEnterForeground()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            guard !isExiting else { return }
             co.didBecomeActive()
             flashChrome()
             StatusBarGate.shared.update(
@@ -387,6 +392,9 @@ struct PlayerScreen: View {
             [.primary("好") { co.pipError = nil }]
         }
         .onAppear {
+            isExiting = false
+            statusBarReleased = false
+            portraitRestored = false
             MusicPlayerEngine.shared.enterImmersive("video")
             StatusBarGate.shared.acquire(
                 owner: statusBarOwner,
@@ -398,6 +406,7 @@ struct PlayerScreen: View {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
         }
         .compatOnChange(of: keepScreenAwake) { awake in
+            guard !isExiting else { return }
             UIApplication.shared.isIdleTimerDisabled = awake
         }
         .compatOnChange(of: landscape || !controlsVisible || panel == .danmaku) { hideBar in
@@ -413,10 +422,16 @@ struct PlayerScreen: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             MusicPlayerEngine.shared.leaveImmersive("video")
-            StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
+            if !statusBarReleased {
+                statusBarReleased = true
+                StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
+            }
             co.teardown()
             adjuster.restoreBrightness()
-            OrientationGate.lockPortrait()
+            if !portraitRestored {
+                portraitRestored = true
+                OrientationGate.lockPortrait()
+            }
         }
         .compatOnChange(of: co.notice) { text in
             guard let text else { return }
@@ -799,11 +814,26 @@ struct PlayerScreen: View {
         guard !isExiting else { return }
         isExiting = true
         UIApplication.shared.isIdleTimerDisabled = false
-        StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
-        co.teardown()
+        if !statusBarReleased {
+            statusBarReleased = true
+            StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
+        }
+        // Phase 1 (< 0.2ms, zero engine/AVFoundation/IPC waits): immediately stop timers,
+        // silence callbacks, save cached progress, detach proxy routes, and block surface remounts.
+        co.prepareForImmediateExit()
         adjuster.restoreBrightness()
+        // Trigger navigation dismissal immediately before heavy engine teardown!
         dismiss()
-        OrientationGate.lockPortrait()
+        if !portraitRestored {
+            portraitRestored = true
+            OrientationGate.lockPortrait()
+        }
+        // Phase 2: run engine teardown on the next main runloop turn once dismiss() is queued,
+        // keeping `co` alive until teardown completes (`onDisappear` also calls `teardown()` idempotently).
+        let coordinator = co
+        DispatchQueue.main.async {
+            coordinator.teardown()
+        }
     }
 
     private func portraitControls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {

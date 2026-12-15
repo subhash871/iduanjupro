@@ -13,6 +13,7 @@ import QuartzCore
     /// inverting `expectedPaused` after `play()` and igniting a `pause <-> play` feedback loop.
     private var suppressUntil: CFTimeInterval = 0
     private weak var player: AVPlayer?
+    private var generation = 0
     private var observation: NSObjectProtocol?
 
     func expectPaused(_ paused: Bool) { expectedPaused = paused }
@@ -23,17 +24,24 @@ import QuartzCore
     }
 
     func bind(_ player: AVPlayer?) {
-        if self.player === player { return }
+        if let player, self.player === player { return }
+        generation &+= 1
         if let observation { NotificationCenter.default.removeObserver(observation) }
         observation = nil
         self.player = player
         guard let player else { return }
-        observation = NotificationCenter.default.addObserver(forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main) { [weak self, weak player] note in
-            guard note.userInfo?[AVPlayer.rateDidChangeReasonKey] as? String == AVPlayer.RateDidChangeReason.setRateCalled.rawValue else { return }
-            MainActor.assumeIsolated {
-                guard let self, let player, self.player === player, self.acceptingRequests else { return }
-                guard CACurrentMediaTime() >= self.suppressUntil else { return }
-                let paused = player.rate == 0
+        let binding = generation
+        // AVFoundation can post while the main actor is waiting for teardown.
+        observation = NotificationCenter.default.addObserver(
+            forName: AVPlayer.rateDidChangeNotification, object: player, queue: nil
+        ) { [weak self] note in
+            guard let sender = note.object as? AVPlayer,
+                  note.userInfo?[AVPlayer.rateDidChangeReasonKey] as? String == AVPlayer.RateDidChangeReason.setRateCalled.rawValue else { return }
+            let paused = sender.rate == 0
+            let postedAt = CACurrentMediaTime()
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == binding, let player = self.player,
+                      self.acceptingRequests, postedAt >= self.suppressUntil else { return }
                 // Natural EOF is not the PiP pause button. It must reach onEnded without
                 // cancelling the intent that starts the next episode.
                 if paused, let item = player.currentItem, item.duration.isNumeric,

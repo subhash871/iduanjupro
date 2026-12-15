@@ -9,12 +9,14 @@ extension PlaybackCoordinator {
     // MARK: Controls
 
     func togglePause() {
+        guard !isExitingOrTornDown else { return }
         // Interrupted: playback is already stopped whatever the button shows, so this tap means ▶.
         let failed = current.flatMap { errors[$0] } != nil
         setPaused(failed || interrupted || (readyIndex != nil && engine.isPaused && !engine.isWaiting) ? false : wantsPlayback)
     }
 
     func setPaused(_ value: Bool) {
+        guard !isExitingOrTornDown else { return }
         pausedByBackground = false
         let wasInterrupted = interrupted
         if !value {
@@ -46,6 +48,7 @@ extension PlaybackCoordinator {
     }
 
     func play() {
+        guard !isExitingOrTornDown else { return }
         startTimer()
         setPrefetchPaused(false)
         activateAudioSession()
@@ -57,7 +60,7 @@ extension PlaybackCoordinator {
 
     func bindTransportRequests(_ target: PlayerEngine) {
         target.onPlaybackRequested = { [weak self, weak target] playing in
-            guard let self, let target, self.engine === target, !self.restoringPiP else { return }
+            guard let self, !self.isExitingOrTornDown, let target, self.engine === target, !self.restoringPiP else { return }
             if !playing, Date() < self.pipRestoreGraceUntil {
                 self.resumeIfRequested()
                 return
@@ -72,6 +75,7 @@ extension PlaybackCoordinator {
     }
 
     func resumeIfRequested() {
+        guard !isExitingOrTornDown else { return }
         guard wantsPlayback, !interrupted, readyIndex != nil, engine.isPaused else { return }
         play()
     }
@@ -83,7 +87,7 @@ extension PlaybackCoordinator {
 
     func bindSRStats(_ target: PlayerEngine) {
         target.onSRStatsChange = { [weak self, weak target] stats in
-            guard let self, let target, self.engine === target, self.srStats != stats else { return }
+            guard let self, !self.isExitingOrTornDown, let target, self.engine === target, self.srStats != stats else { return }
             self.srStats = stats
             self.showSRHandoffNoticeIfReady()
         }
@@ -225,6 +229,7 @@ extension PlaybackCoordinator {
 
     /// Follow the playhead (seek restarts prefetch from the new position) and refresh the HUD figure.
     func updatePrefetch(at t: Double, force: Bool = false) {
+        guard !isExitingOrTornDown else { return }
         guard let i = readyIndex, let tok = prefetchTokens[i] else { return }
         guard force || Date().timeIntervalSince(lastPrefetchPoll) > 1 else { return }
         lastPrefetchPoll = Date()
@@ -263,6 +268,7 @@ extension PlaybackCoordinator {
     }
 
     func tick() {
+        guard !isExitingOrTornDown else { return }
         guard readyIndex != nil else { return }
         let t = engine.currentTime
         guard t.isFinite else { return }
@@ -381,7 +387,7 @@ extension PlaybackCoordinator {
         guard force || Date().timeIntervalSince(lastSave) > 4 else { return }
         // A seek in flight counts from its target; before the first frame the core still reports the old item's clock.
         guard hasFirstFrame || !force else { return }
-        let seconds = seekHold?.target ?? (force ? engine.currentTime : time)
+        let seconds = seekHold?.target ?? (force && !isExitingOrTornDown ? engine.currentTime : time)
         guard seconds.isFinite, seconds > 0 else { return }
         lastSave = Date()
         // Deep links / season switches may carry a bare series; fill title & cover from the loaded detail.

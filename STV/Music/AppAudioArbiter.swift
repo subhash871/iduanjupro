@@ -92,6 +92,7 @@ final class AppAudioArbiter: ObservableObject {
     var novelAudioHooks: NovelAudioHooks?
 
     private var headphoneUnpluggedDuringInterrupt = false
+    private var deferredResume: Task<Void, Never>?
     private var routeObserver: NSObjectProtocol?
 
     private init() {
@@ -135,6 +136,7 @@ final class AppAudioArbiter: ObservableObject {
 
     /// Called when a foreground audio source starts playback.
     func claim(_ owner: Owner, now: Date = Date()) {
+        cancelDeferredResume()
         if owner == .music {
             if activeOwner == .video {
                 videoHooks?.pauseForMusicTakeover()
@@ -162,6 +164,7 @@ final class AppAudioArbiter: ObservableObject {
 
     /// Called when Video / Novel TTS / Novel Audiobook finishes or exits.
     func release(_ owner: Owner, now: Date = Date(), appInForeground: Bool? = nil) {
+        if owner == .music { cancelDeferredResume() }
         let fg = appInForeground ?? (UIApplication.shared.applicationState == .active)
         let shouldResume: Bool
         if let started = musicInterruptedAt, musicInterruptedBy == owner {
@@ -182,7 +185,11 @@ final class AppAudioArbiter: ObservableObject {
             activeOwner = shouldResume ? .music : .none
         }
         if shouldResume {
-            musicHooks?.fadeInAndResume()
+            deferredResume = Task { @MainActor [weak self] in
+                guard !Task.isCancelled, let self, self.activeOwner == .none || self.activeOwner == .music else { return }
+                self.deferredResume = nil
+                self.musicHooks?.fadeInAndResume()
+            }
         } else if activeOwner == .none {
             // Restore music lock-screen metadata if music still holds a paused queue.
             musicHooks?.refreshLockScreen()
@@ -199,7 +206,13 @@ final class AppAudioArbiter: ObservableObject {
         clearPendingResume()
     }
 
+    func cancelDeferredResume() {
+        deferredResume?.cancel()
+        deferredResume = nil
+    }
+
     func clearPendingResume() {
+        cancelDeferredResume()
         musicInterruptedAt = nil
         musicInterruptedBy = nil
     }

@@ -76,6 +76,13 @@ final class LocalHLSProxy: @unchecked Sendable {
     private let queue = DispatchQueue(label: "stv.hlsproxy")
     // Owned only on queue until a complete request is handed to handle().
     private var pendingHeaders: [ObjectIdentifier: NWConnection] = [:]
+    private typealias Connections = [ObjectIdentifier: NWConnection]
+    private var activeConnections: [String: Connections] = [:]
+    // Both fields are protected by lock. A terminal state can precede request parsing.
+    private final class ConnectionState: @unchecked Sendable {
+        var token: String?
+        var closed = false
+    }
     private let probeQueue = DispatchQueue(label: "stv.hlsproxy.probe")
     /// Serialises route cancellation + disk deletion off the main thread while keeping stop-before-delete order.
     private let disposeQueue = DispatchQueue(label: "stv.hlsproxy.dispose", qos: .utility)
@@ -250,18 +257,18 @@ final class LocalHLSProxy: @unchecked Sendable {
         let token = strongToken ? UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased() : String(UUID().uuidString.prefix(8)).lowercased()
         let pf = budget > 0 ? makePrefetcher(token, budget, headers, strip, lan, direct) : nil
         lock.lock()
-        var evicted: [(String, Route)] = []
+        var evicted: [(String, Route, Connections)] = []
         if routes.count >= 64 {
             let oldest = routes.sorted { $0.value.seq < $1.value.seq }.prefix(16)
             for (k, v) in oldest {
                 routes.removeValue(forKey: k)
-                evicted.append((k, v))
+                evicted.append((k, v, activeConnections.removeValue(forKey: k) ?? [:]))
             }
         }
         nextSeq &+= 1
         routes[token] = Route(headers: headers, strip: strip, prefetcher: pf, lan: lan, direct: direct, seq: nextSeq)
         lock.unlock()
-        for (k, r) in evicted { dispose(r, token: k) }
+        for (k, r, connections) in evicted { disposeAsync(r, token: k, connections: connections) }
         return "http://127.0.0.1:\(port)/\(token)/\(kind)?u=\(Self.b64(upstream))"
     }
 
@@ -382,6 +389,15 @@ final class LocalHLSProxy: @unchecked Sendable {
         return start()
     }
 
+    func ensureListeningAsync() async -> UInt16? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: self.ensureListening())
+            }
+        }
+    }
+
+    // Foreground notifications still need a health probe even with a bound listener.
     func ensureListeningAsync() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = self?.ensureListening()
@@ -430,27 +446,23 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     /// Leaving the player: detach route immediately and stop downloads / delete cache off the main thread.
     func release(_ token: String) {
-        lock.lock(); let r = routes.removeValue(forKey: token); lock.unlock()
-        if let r { disposeAsync(r, token: token) }
-    }
-
-    private func disposeAsync(_ r: Route, token: String) {
-        r.playlists.values.forEach { $0.cancel() }
-        r.headTasks.values.forEach { $0.cancel() }
-        r.inFlightResources.values.forEach { $0.cancel() }
-        if let td = r.td { Task { await td.cancel() } }
-        let prefetcher = r.prefetcher
-        let guardedNet = r.guardedNet
-        let shouldDeleteStore = prefetcher != nil || !r.headKeys.isEmpty
-        disposeQueue.async {
-            prefetcher?.stop()
-            guardedNet?.cancel()
-            if shouldDeleteStore { PrefetchStore.shared.remove(token) }
+        let (route, connections) = locked {
+            (routes.removeValue(forKey: token), activeConnections.removeValue(forKey: token) ?? [:])
         }
+        if let route { disposeAsync(route, token: token, connections: connections) }
     }
 
-    private func dispose(_ r: Route, token: String) {
-        disposeAsync(r, token: token)
+    private func disposeAsync(_ r: Route, token: String, connections: Connections) {
+        disposeQueue.async {
+            connections.values.forEach { $0.cancel() }
+            r.playlists.values.forEach { $0.cancel() }
+            r.headTasks.values.forEach { $0.cancel() }
+            r.inFlightResources.values.forEach { $0.cancel() }
+            if let td = r.td { Task { await td.cancel() } }
+            r.prefetcher?.stop()
+            r.guardedNet?.cancel()
+            if r.prefetcher != nil || !r.headKeys.isEmpty { PrefetchStore.shared.remove(token) }
+        }
     }
 
     private func start() -> UInt16? {
@@ -592,16 +604,33 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     private func serve(_ c: NWConnection) {
         let id = ObjectIdentifier(c)
+        let tracking = ConnectionState()
         pendingHeaders[id] = c
+        // Final sends complete after handle returns. Track through cancel and forceCancel.
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            guard let self, let c else { return }
+            switch state {
+            case .failed, .cancelled:
+                self.pendingHeaders[id] = nil
+                self.locked {
+                    tracking.closed = true
+                    guard let token = tracking.token else { return }
+                    self.activeConnections[token]?[id] = nil
+                    if self.activeConnections[token]?.isEmpty == true { self.activeConnections[token] = nil }
+                }
+                if case .failed = state { c.cancel() }
+            default: break
+            }
+        }
         c.start(queue: queue)
         queue.asyncAfter(deadline: .now() + 15) { [weak self, weak c] in
             guard let c, self?.pendingHeaders.removeValue(forKey: id) != nil else { return }
             c.cancel()
         }
-        read(c, Data())
+        read(c, Data(), tracking)
     }
 
-    private func read(_ c: NWConnection, _ acc: Data) {
+    private func read(_ c: NWConnection, _ acc: Data, _ tracking: ConnectionState) {
         c.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak c] data, _, done, err in
             guard let c else { return }
             guard let self else { c.cancel(); return }
@@ -612,17 +641,17 @@ final class LocalHLSProxy: @unchecked Sendable {
             if let end = buf.range(of: Data("\r\n\r\n".utf8)) {
                 self.pendingHeaders[id] = nil
                 let head = String(decoding: buf[..<end.lowerBound], as: UTF8.self)
-                Task { await self.handle(c, head) }
+                Task { await self.handle(c, head, tracking) }
             } else if done || err != nil || buf.count > 65_536 {
                 self.pendingHeaders[id] = nil
                 c.cancel()
             } else {
-                self.read(c, buf)
+                self.read(c, buf, tracking)
             }
         }
     }
 
-    private func handle(_ c: NWConnection, _ head: String) async {
+    private func handle(_ c: NWConnection, _ head: String, _ tracking: ConnectionState) async {
         let lines = head.split(separator: "\r\n")
         let parts = (lines.first ?? "").split(separator: " ")
         let rangeHeader = lines.dropFirst().first { $0.lowercased().hasPrefix("range:") }
@@ -636,12 +665,20 @@ final class LocalHLSProxy: @unchecked Sendable {
         let comps = target.split(separator: "?", maxSplits: 1).map(String.init)
         if comps[0] == "/_health" { return reply(c, 200, "text/plain", Data("ok".utf8), head: isHead) }
         let segs = comps[0].split(separator: "/").map(String.init)
-        if segs.count == 2, segs[0] == "tg" {
-            guard let td = route("tg-\(Self.tdFileId(segs[1]))")?.td else { return reply(c, 404, "text/plain", Data(), head: isHead) }
+        guard segs.count == 2 else { return reply(c, 404, "text/plain", Data(), head: isHead) }
+        let routeToken = segs[0] == "tg" ? "tg-\(Self.tdFileId(segs[1]))" : segs[0]
+        guard let rt = locked({ () -> Route? in
+            guard !tracking.closed, let route = routes[routeToken] else { return nil }
+            tracking.token = routeToken
+            activeConnections[routeToken, default: [:]][ObjectIdentifier(c)] = c
+            return route
+        }) else { return reply(c, 404, "text/plain", Data(), head: isHead) }
+        if segs[0] == "tg" {
+            guard let td = rt.td else { return reply(c, 404, "text/plain", Data(), head: isHead) }
             return await serveTD(c, td, range: rangeHeader, head: isHead)
         }
-        if segs.count == 2, segs[1] == "k.key" {
-            guard let key = route(segs[0])?.hlsKey else { return reply(c, 404, "text/plain", Data(), head: isHead) }
+        if segs[1] == "k.key" {
+            guard let key = rt.hlsKey else { return reply(c, 404, "text/plain", Data(), head: isHead) }
             return reply(c, 200, "application/octet-stream", key, head: isHead)
         }
         let encodedUpstream: String? = {
@@ -651,10 +688,9 @@ final class LocalHLSProxy: @unchecked Sendable {
             }
             return nil
         }()
-        guard segs.count == 2, let encodedUpstream,
+        guard let encodedUpstream,
               let upstream = Self.unb64(encodedUpstream), let url = URL(string: upstream) ?? TVBoxUrl.url(upstream),
               url.scheme == "https" || url.scheme == "http" else { return reply(c, 404, "text/plain", Data(), head: isHead) }
-        guard let rt = route(segs[0]) else { return reply(c, 404, "text/plain", Data(), head: isHead) }
         do { try await LanPolicy.check(upstream, lan: rt.lan) } catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: isHead) }
         let activePort = locked { port != 0 ? port : preferredPort }
         let headers = rt.headers

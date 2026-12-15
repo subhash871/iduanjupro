@@ -92,6 +92,7 @@ extension PlaybackCoordinator {
     /// True when the latest episode change came from automatic next-episode advance (keeps playback chrome hidden).
 
     func select(_ index: Int?, autoAdvance: Bool = false) {
+        guard !isExitingOrTornDown else { return }
         guard let index, index != current, episodes.indices.contains(index) else { return }
         if replay != nil {
             replay = nil
@@ -112,6 +113,7 @@ extension PlaybackCoordinator {
     func releaseHeldFrame() { if heldFrame != nil { heldFrame = nil } }
 
     func activate(_ i: Int, announcingSRHandoff: Bool = false) {
+        guard !isExitingOrTornDown else { return }
         guard i == current, episodes.indices.contains(i), observer != nil else { return }
         startTimer()
         save(force: true)
@@ -613,6 +615,7 @@ extension PlaybackCoordinator {
     /// fresh resolve) → next stream (画质 / 播放源) → next 线路 → error with the code. When AVPlayer stalls before showing a frame,
     /// MPVKit still gets one chance on the same source before refreshing or switching lines.
     func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
+        guard !isExitingOrTornDown else { return }
         // A proxy socket or a synthesized first-frame watchdog timeout cannot identify a bad CDN.
         if !Self.isLoopback(src), !Self.isDecoderFailure(error),
            Self.isUpstreamFailure(error, stalled: stalled), let host = cdnHost(for: i, src: src) {
@@ -646,13 +649,20 @@ extension PlaybackCoordinator {
             if connError || staleLocalHLS {
                 if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
                 if case .direct(let u) = src, LocalHLSProxy.token(of: u.absoluteString) != nil {
-                    _ = LocalHLSProxy.shared.ensureListening()
                     if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
                     prepared[i] = nil
                     attempts[i]?.engines = []
                     let pos = max(0, seekHold?.target ?? engine.currentTime)
                     if !isLive, pos > 0.05 { carryPosition = (i, pos) }
-                    activate(i)
+                    // Invalidate callbacks from the failed item while the listener restarts.
+                    let token = UUID()
+                    activation = token
+                    Task { [weak self] in
+                        guard self?.activation == token else { return }
+                        _ = await LocalHLSProxy.shared.ensureListeningAsync()
+                        guard let self, self.activation == token, !self.isExitingOrTornDown else { return }
+                        self.activate(i)
+                    }
                     return
                 }
             }
@@ -854,6 +864,7 @@ extension PlaybackCoordinator {
     }
 
     func prepare(_ i: Int) async throws -> Source {
+        guard !isExitingOrTornDown else { throw CancellationError() }
         if series.source.isDynamic, sourceResolver == nil, replay == nil, let at = resolvedAt[i], Date().timeIntervalSince(at) > Self.addressLifetime { dropAddress(i) }
         if let source = prepared[i] {
             if case .file(let url) = source, !FileManager.default.fileExists(atPath: url.path) {
@@ -918,6 +929,7 @@ extension PlaybackCoordinator {
                 // TDLib video: plain progressive file from the loopback proxy, downloaded window by window.
                 guard let ref = TDFileRef(s.url) else { throw ProviderError.invalid(s.url) }
                 let source = try await TDLibService.shared.streamSource()
+                try Task.checkCancellation()
                 guard let src = await self?.tdStream(ref, source: source, budget: budget, index: i) else {
                     throw ProviderError.upstream("本地播放代理启动失败")
                 }
@@ -944,6 +956,7 @@ extension PlaybackCoordinator {
                 // Any container, any host, often token-bound to one connection: only 点播 HLS goes through the proxy
                 // (ad filter, pre-buffer); everything else is opened directly by whichever core handles it.
                 try await LanPolicy.check(s.url, lan: s.lan)
+                try Task.checkCancellation()
                 guard let u = URL(string: s.url) ?? TVBoxUrl.url(s.url) else { throw ProviderError.invalid(s.url) }
                 if !bypass, series.source.tvboxLiveUID == nil, s.key.isEmpty, MediaContainer.of(u, stream: s) == .hls {
                     if let proxied = await self?.prebuffered(s, budget: budget, index: i) { return proxied }
