@@ -5,6 +5,22 @@ struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
     @ObservedObject private var theme = AppThemeStore.shared
     @ObservedObject private var statusBar = StatusBarGate.shared
+    @State private var pendingSync: Task<Void, Never>?
+
+    private func scheduleForegroundSync() {
+        pendingSync?.cancel()
+        pendingSync = Task(priority: .utility) {
+            do { try await Task.sleep(nanoseconds: 4_500_000_000) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            await WebDAVSync.shared.autoSyncIfNeeded()
+            guard !Task.isCancelled else { return }
+            RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
+            // checkNow refreshes plugin subscriptions after checking power and thermal state.
+            _ = await RealtimeSubscriptionEngine.shared.checkNow(force: false)
+        }
+    }
+
     init() {
         CFSolver.install()
         // Load plugin / 采集站 indexes & theme before anything reads `Sites.all`, `SourceGate`, or `STVTheme`.
@@ -56,12 +72,8 @@ struct STVApp: App {
                     guard !isUnitTestHost else { return }
                     RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
                     RealtimeSubscriptionEngine.shared.startForegroundTimer()
+                    scheduleForegroundSync()
                     await CFCookies.restoreFromWebKit()
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    await WebDAVSync.shared.autoSyncIfNeeded()
-                    RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
-                    await PluginStore.shared.autoRefreshSubscriptionsIfNeeded()
-                    _ = await RealtimeSubscriptionEngine.shared.checkNow(force: false)
                     #if DEBUG
                     // `STV_CF_SELFTEST=<url>`: run the silent solver against a public CF JS-challenge page and
                     // re-request it with URLSession (synced cookie + learned UA); results go to 站点诊断日志.
@@ -93,12 +105,12 @@ struct STVApp: App {
                     guard !isUnitTestHost else { return }
                     RealtimeSubscriptionEngine.shared.syncWithFavorites(LibraryStore.shared.favorites)
                     RealtimeSubscriptionEngine.shared.startForegroundTimer()
-                    Task {
-                        await PluginStore.shared.autoRefreshSubscriptionsIfNeeded()
-                        _ = await RealtimeSubscriptionEngine.shared.checkNow(force: false)
-                    }
+                    scheduleForegroundSync()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    pendingSync?.cancel()
+                    pendingSync = nil
+                    LibraryStore.shared.flush()
                     SourceGate.shared.relock()
                     RealtimeSubscriptionEngine.shared.stopForegroundTimer()
                     RealtimeSubscriptionEngine.shared.scheduleBackgroundRefresh()

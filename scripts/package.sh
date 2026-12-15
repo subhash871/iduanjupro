@@ -13,6 +13,13 @@ LOG_DIR="${STV_BUILD_LOG_DIR:-$OUT/logs}"
 mkdir -p "$LOG_DIR"
 xcodegen generate >/dev/null
 common=(-project STV.xcodeproj -scheme STV -configuration Release CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="")
+FAST_RELEASE_DEFAULT=0
+if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+  FAST_RELEASE_DEFAULT=1
+fi
+if [[ "${STV_FAST_RELEASE:-$FAST_RELEASE_DEFAULT}" == "1" ]]; then
+  common+=(SWIFT_COMPILATION_MODE=incremental)
+fi
 
 xcodebuild "${common[@]}" -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath DerivedDataRelease build 2>&1 | tee "$LOG_DIR/ios.log"
 APP_PLIST=DerivedDataRelease/Build/Products/Release-iphoneos/STV.app/Info.plist

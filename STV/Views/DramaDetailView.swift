@@ -33,12 +33,13 @@ enum EpisodeGroups {
         let b = episodes.indices.contains(r.end) ? episodes[r.end].ep : r.end + 1
         return a == b ? "\(a)" : "\(a)-\(b)"
     }
+    private static let episodeTrimChars = CharacterSet(charactersIn: " 集话期回EePp.")
     /// Sources that name their episodes ("20240105期", "正片", "番外") need the names; plain "第 12 集" lists read better as numbers.
     static func named(_ episodes: [HGEpisode]) -> Bool {
         episodes.contains { e in
             let t = e.title.trimmingCharacters(in: .whitespaces)
             guard !t.isEmpty else { return false }
-            let core = t.replacingOccurrences(of: "第", with: "").trimmingCharacters(in: CharacterSet(charactersIn: " 集话期回EePp."))
+            let core = t.replacingOccurrences(of: "第", with: "").trimmingCharacters(in: episodeTrimChars)
             return Int(core) != e.ep
         }
     }
@@ -649,7 +650,7 @@ struct DramaDetailView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if !d.tags.isEmpty || !actorNames.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        LazyHStack(spacing: 6) {
                             ForEach(d.tags, id: \.self) { t in
                                 NavigationLink(value: Route.searchFor(t, source: series.source)) {
                                     HStack(spacing: 3) {
@@ -812,7 +813,7 @@ struct DramaDetailView: View {
             DSSectionHeader(title: "播放线路", note: "\(d.lines.count) 条可选", inset: inset)
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    LazyHStack(spacing: 8) {
                         ForEach(d.lines) { line in
                             let on = line.id == current
                             Button { pick(line) } label: {
@@ -952,7 +953,7 @@ struct DramaDetailView: View {
                     let current = d.lines.contains { $0.id == lineID } ? lineID : d.lines.first?.id
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
+                            LazyHStack(spacing: 8) {
                                 ForEach(d.lines) { line in
                                     let on = line.id == current
                                     Button { pick(line) } label: {
@@ -970,11 +971,12 @@ struct DramaDetailView: View {
                 }
 
                 if ranges.count > 1 {
-                    let order = ascending ? Array(ranges.indices) : Array(ranges.indices.reversed())
+                    let rangeCount = ranges.count
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(order, id: \.self) { i in
+                            LazyHStack(spacing: 8) {
+                                ForEach(0..<rangeCount, id: \.self) { offset in
+                                    let i = ascending ? offset : (rangeCount - 1 - offset)
                                     Button {
                                         DS.tick()
                                         withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { group = i }
@@ -1200,21 +1202,15 @@ struct DramaDetailView: View {
         }
     }
 
-    private var availableSwitchTargets: [DramaSource] {
-        var list = SourceGate.shared.searchSources
-        if let repo = TVBoxStore.shared.activeRepo {
-            let tvb = TVBoxStore.shared.visibleSites(repo, adult: SourceGate.shared.unlocked)
-                .filter { $0.site.searchable && repo.block($0.site.kind) == nil }
-                .map { DramaSource.tvbox($0.uid) }
-            for s in tvb where !list.contains(s) {
-                list.append(s)
-            }
-        }
-        return list.filter { $0 != series.source }
-    }
-
     private var canSwitchSource: Bool {
-        !availableSwitchTargets.isEmpty
+        if SourceGate.shared.searchSources.contains(where: { $0 != series.source }) {
+            return true
+        }
+        if let repo = TVBoxStore.shared.activeRepo {
+            return TVBoxStore.shared.visibleSites(repo, adult: SourceGate.shared.unlocked)
+                .contains { $0.site.searchable && repo.block($0.site.kind) == nil && DramaSource.tvbox($0.uid) != series.source }
+        }
+        return false
     }
 
     private func switchToSourceSeries(_ target: HGSeries) {
@@ -1622,7 +1618,7 @@ private struct RichNestedListView: View {
                                     CoverView(
                                         url: item.cover,
                                         corner: 12,
-                                        maxPixelSize: CoverPixels.wide,
+                                        maxPixelSize: isWide ? CoverPixels.wide : CoverPixels.poster,
                                         fallback: item.cover
                                     )
                                     .aspectRatio(isWide ? 16 / 9 : 3 / 4, contentMode: .fit)
@@ -1663,7 +1659,7 @@ private struct RichNestedListView: View {
                         NavigationLink(value: Route.series(item)) {
                             HStack(alignment: .center, spacing: 12) {
                                 if !item.cover.isEmpty {
-                                    CoverView(url: item.cover, corner: 10, maxPixelSize: CoverPixels.wide, fallback: item.cover)
+                                    CoverView(url: item.cover, corner: 10, maxPixelSize: CoverPixels.poster, fallback: item.cover)
                                         .frame(width: 136, height: 80)
                                 }
                                 VStack(alignment: .leading, spacing: 6) {
@@ -1745,7 +1741,7 @@ private struct RichDetailBlocksView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        LazyVStack(alignment: .leading, spacing: 14) {
             ForEach(renderItems) { item in
                 switch item {
                 case .videoGroup(let groupID, let variants):
@@ -2005,7 +2001,7 @@ private struct InlineBlockVideoPlayer: View {
 
             if variants.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    LazyHStack(spacing: 8) {
                         ForEach(Array(variants.enumerated()), id: \.offset) { idx, blk in
                             let on = idx == selectedIndex
                             Button {
@@ -2392,6 +2388,7 @@ private struct DetailPlayButton: View {
     @ObservedObject private var library = LibraryStore.shared
     @Environment(\.colorScheme) private var scheme
     @Environment(\.appVisualTheme) private var visualTheme
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     private var resume: WatchProgress? { library.progress(for: series) }
 
@@ -2451,22 +2448,35 @@ private struct DetailPlayButton: View {
             .contentShape(Capsule())
 
             if visualTheme == .liquidGlass && floating {
-                label
-                    .liquidGlassCapsule(tone: .tinted(bgFill), interactive: true)
-                    .shadow(color: useAccentFill ? bgFill.opacity(0.24) : STVTheme.barShadow, radius: 10, y: 4)
+                if lowPower {
+                    label
+                        .liquidGlassCapsule(tone: .tinted(bgFill), interactive: true)
+                        .overlay(Capsule().strokeBorder(STVTheme.hairline, lineWidth: 0.8))
+                } else {
+                    label
+                        .liquidGlassCapsule(tone: .tinted(bgFill), interactive: true)
+                        .shadow(color: useAccentFill ? bgFill.opacity(0.22) : STVTheme.barShadow, radius: 4, y: 2)
+                }
             } else {
                 label
-                    .background(Capsule().fill(bgFill))
-                    .shadow(
-                        color: useAccentFill ? bgFill.opacity(0.24) : STVTheme.barShadow,
-                        radius: floating ? 12 : 7,
-                        y: floating ? 5 : 3
-                    )
+                    .background {
+                        if lowPower {
+                            Capsule()
+                                .fill(bgFill)
+                                .overlay(Capsule().strokeBorder(STVTheme.hairline, lineWidth: 0.8))
+                        } else {
+                            Capsule()
+                                .fill(bgFill.shadow(.drop(color: useAccentFill ? bgFill.opacity(0.22) : STVTheme.barShadow, radius: 4, y: 2)))
+                        }
+                    }
             }
         }
         .buttonStyle(PressScale(scale: 0.97))
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         .accessibilityIdentifier(id ?? "detail.play")
     }
 }
@@ -2572,9 +2582,11 @@ private struct EpisodeCells: View {
     let onPick: ((Int) -> Void)?
 
     var body: some View {
-        let order = ascending ? Array(range.start...range.end) : Array((range.start...range.end).reversed())
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 8) {
-            ForEach(order, id: \.self) { i in
+        let count = max(0, range.end - range.start + 1)
+        let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: max(1, columns))
+        LazyVGrid(columns: gridColumns, spacing: 8) {
+            ForEach(0..<count, id: \.self) { offset in
+                let i = ascending ? (range.start + offset) : (range.end - offset)
                 if episodes.indices.contains(i) { cell(i, episodes[i]) }
             }
         }
@@ -2583,22 +2595,39 @@ private struct EpisodeCells: View {
     @ViewBuilder private func cell(_ i: Int, _ e: HGEpisode) -> some View {
         let on = resume == i
         let watched = resume.map { i < $0 } ?? false
-        let label = cellLabel(e, on: on, watched: watched)
+        let hasNamedTitle = named && !e.title.isEmpty
+        let label = EpisodeCellLabel(
+            text: hasNamedTitle ? e.title : "\(e.ep)",
+            named: named,
+            on: on,
+            watched: watched
+        ).equatable()
+        let a11yLabel = hasNamedTitle ? e.title : "第 \(e.ep) 集"
+        let a11yValue = on ? "上次看到" : (watched ? "已看" : "")
         if let onPick {
             Button { onPick(i) } label: { label }
                 .buttonStyle(PressScale(scale: 0.94))
-                .accessibilityLabel(named && !e.title.isEmpty ? e.title : "第 \(e.ep) 集")
-                .accessibilityValue(on ? "上次看到" : (watched ? "已看" : ""))
+                .accessibilityLabel(a11yLabel)
+                .accessibilityValue(a11yValue)
         } else {
             NavigationLink(value: Route.play(series, i)) { label }
                 .buttonStyle(PressScale(scale: 0.94))
-                .accessibilityLabel(named && !e.title.isEmpty ? e.title : "第 \(e.ep) 集")
-                .accessibilityValue(on ? "上次看到" : (watched ? "已看" : ""))
+                .accessibilityLabel(a11yLabel)
+                .accessibilityValue(a11yValue)
         }
     }
+}
 
-    private func cellLabel(_ e: HGEpisode, on: Bool, watched: Bool) -> some View {
-        Text(named && !e.title.isEmpty ? e.title : "\(e.ep)")
+private struct EpisodeCellLabel: View, Equatable {
+    let text: String
+    let named: Bool
+    let on: Bool
+    let watched: Bool
+
+    private static let cellShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+    var body: some View {
+        Text(text)
             .dsFont(named ? 12.5 : 15, on ? .bold : .semibold, relativeTo: .subheadline)
             .lineLimit(named ? 2 : 1)
             .minimumScaleFactor(0.8)
@@ -2608,10 +2637,10 @@ private struct EpisodeCells: View {
             .frame(maxWidth: .infinity, minHeight: 44)
             .background(
                 on ? STVTheme.accentSoft : (watched ? STVTheme.rail : STVTheme.glass),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                in: Self.cellShape
             )
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                Self.cellShape
                     .strokeBorder(on ? STVTheme.accentLine : STVTheme.hairline, lineWidth: on ? 1.2 : 0.6)
             }
             .overlay(alignment: .bottom) {
@@ -2622,18 +2651,33 @@ private struct EpisodeCells: View {
                         .padding(.bottom, 4)
                 }
             }
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Self.cellShape)
     }
 }
 
 /// Poster shadow from a plain shape (the cover itself is never flattened for it).
+/// Uses a compact 4pt blur radius (or flat hairline border in Low Power Mode) to avoid heavy offscreen GPU passes.
 private struct PosterLift: ViewModifier {
     let corner: CGFloat
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
     func body(content: Content) -> some View {
-        content.background {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(Color.black.shadow(.drop(color: .black.opacity(0.34), radius: 14, y: 10)))
-                .padding(1)
+        Group {
+            if lowPower {
+                content.overlay(
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .strokeBorder(STVTheme.cardBorder, lineWidth: 0.8)
+                )
+            } else {
+                content.background {
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .fill(Color.black.shadow(.drop(color: .black.opacity(0.24), radius: 4, y: 2)))
+                        .padding(1)
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
     }
 }

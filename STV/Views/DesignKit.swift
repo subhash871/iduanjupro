@@ -107,8 +107,8 @@ private struct DSCardGround: ViewModifier {
             if onGlass {
                 // Inside a glass sheet a card is only a quiet fill, so the sheet stays one piece of glass.
                 shape.fill(STVTheme.glass)
-            } else if scheme == .light {
-                shape.fill(STVTheme.card.shadow(.drop(color: STVTheme.shadowSoft, radius: 14, y: 10)))
+            } else if scheme == .light && !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                shape.fill(STVTheme.card.shadow(.drop(color: STVTheme.shadowSoft, radius: 3, y: 1.5)))
             } else {
                 shape.fill(STVTheme.card)
             }
@@ -191,6 +191,7 @@ private struct DSAmbient: ViewModifier {
                 STVTheme.bg
                     .padding(.leading, -railInset)
                     .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
     }
 }
@@ -206,11 +207,12 @@ struct AmbientGlow: View {
                                    .init(color: c[1].opacity(0), location: 0.72)],
                            center: .center, startRadius: 0, endRadius: h)
                 .frame(width: h * 2, height: h * 2)
-                .scaleEffect(x: 1.3 * w / h, y: 1)
+                .scaleEffect(x: max(0.01, 1.3 * w / h), y: 1)
                 .position(x: 0.25 * w, y: -0.08 * h)
         }
         .frame(height: 380)
         .clipped()
+        .allowsHitTesting(false)
     }
 }
 

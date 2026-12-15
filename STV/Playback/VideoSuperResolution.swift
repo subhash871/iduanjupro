@@ -67,7 +67,7 @@ struct VideoSRConfig: Equatable, Codable, Sendable {
     }
 
     init(
-        preset: VideoSRPreset = .off, debandEnabled: Bool = true, deblockEnabled: Bool = true,
+        preset: VideoSRPreset = .off, debandEnabled: Bool = false, deblockEnabled: Bool = false,
         sharpenStrength: Double = 0.45, smartAutoActivate: Bool = true,
         splitCompareEnabled: Bool = false, splitPosition: Double = 0.5
     ) {
@@ -180,6 +180,11 @@ enum VideoSRShaderManager {
         return directory
     }
 
+    // Low Power Mode imposes at least the fair-state budget without masking higher temperatures.
+    static func effectiveThermalState(_ state: ProcessInfo.ThermalState) -> ProcessInfo.ThermalState {
+        state == .nominal && ProcessInfo.processInfo.isLowPowerModeEnabled ? .fair : state
+    }
+
     static func shouldActivateSR(
         config: VideoSRConfig, sourceSize: CGSize, drawableSize: CGSize,
         isHDR: Bool, thermalState: ProcessInfo.ThermalState
@@ -190,7 +195,13 @@ enum VideoSRShaderManager {
                 && sourceSize.height >= drawableSize.height * 0.96
             if min(sourceSize.width, sourceSize.height) >= 1440 || native { return (false, .off, false) }
         }
-        if thermalState == .critical { return (true, .fsr, true) }
+        switch effectiveThermalState(thermalState) {
+        case .nominal: break
+        case .fair:
+            if config.preset == .fsrcnnx || config.preset == .anime4k { return (true, .fsr, true) }
+        case .serious, .critical: return (false, .off, true)
+        @unknown default: return (false, .off, true)
+        }
         return (true, config.preset, false)
     }
 
@@ -216,7 +227,7 @@ enum VideoSRShaderManager {
             guard let capture = Shader.capture.url() else { return [] }
             urls.append(capture)
         }
-        if config.deblockEnabled || config.debandEnabled {
+        if effectiveThermalState(thermalState) == .nominal, config.deblockEnabled || config.debandEnabled {
             var flags: [String: String] = [:]
             if !config.debandEnabled { flags["SR_DEBAND"] = "0" }
             if !config.deblockEnabled { flags["SR_DEBLOCK"] = "0" }

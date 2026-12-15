@@ -389,6 +389,7 @@ enum SmartSearchRanker {
             var output: [RankedSearchGroup] = []
             // Stable representatives independent of network completion order.
             for key in remaining.keys.sorted() {
+                if Task.isCancelled { return [] }
                 guard var entries = remaining.removeValue(forKey: key) else { continue }
                 if let similar = neighbors[key] {
                     for other in similar.sorted() {
@@ -527,16 +528,87 @@ actor SearchResultCache {
     func clear() { records.removeAll() }
 }
 
+// One worker per query. Pages only append, so a cancelled sort can leave
+// its indexed prefix in place for the next batch or filter change.
+private actor SearchIndexWorker {
+    private var index = SmartSearchRanker.Index()
+    private var indexedCount = 0
+
+    func rank(_ items: [HGSeries], keyword: String, pinned: Set<String>, health: [String: Double],
+              sort: SearchSortMode, filter: SearchTypeFilter) -> ([RankedSearchGroup], [HGSeries])? {
+        guard !Task.isCancelled else { return nil }
+        if indexedCount < items.count {
+            let query = SmartSearchRanker.Query(keyword)
+            for item in items.dropFirst(indexedCount) {
+                guard !Task.isCancelled else { return nil }
+                _ = index.insert(.init(item, query: query))
+                indexedCount += 1
+            }
+        }
+        let groups = index.ranked(pinned: pinned, health: health, sort: sort, filter: filter)
+        guard !Task.isCancelled else { return nil }
+        return (groups, groups.flatMap(\.items))
+    }
+
+    func ordered(_ requests: [SourceRequest], pinned: Set<String>,
+                 metrics: [String: HostHealthMetric]) -> [SourceRequest] {
+        let now = Date()
+        return requests.map { request in
+            let metric = metrics[request.source.siteHost.lowercased()]
+            let score = metric?.score ?? 75
+            let tier: Int
+            if pinned.contains(request.source.rawValue) {
+                tier = 0
+            } else if let metric, metric.successCount > 0 || metric.failureCount > 0 {
+                let degraded = (metric.circuitOpenUntil ?? .distantPast) > now
+                    || metric.consecutiveFailures > 0 || score < 75
+                tier = degraded ? 3 : 1
+            } else {
+                tier = 2
+            }
+            return (request, tier, score, metric?.ewmaLatencyMs ?? 0)
+        }.sorted { a, b in
+            if a.1 != b.1 { return a.1 < b.1 }
+            if a.2 != b.2 { return a.2 > b.2 }
+            return a.3 < b.3
+        }.map { $0.0 }
+    }
+}
+
+// Deduplicate off the main actor independently of any in-flight ranking.
+// Seed lazily so restoring a cached page is just a copy of its arrays.
+private actor SearchPageDeduplicator {
+    private var seen = Set<String>()
+    private var previous: [HGSeries]
+
+    init(previous: [HGSeries]) { self.previous = previous }
+
+    func unique(_ response: SourceRequest.Response) -> SourceRequest.Response {
+        guard !response.items.isEmpty else { return response }
+        if !previous.isEmpty {
+            seen = Set(previous.map(\.id))
+            previous = []
+        }
+        var result = response
+        result.items = response.items.filter { seen.insert($0.id).inserted }
+        // Stop providers that repeat an entire page without advancing.
+        if result.items.isEmpty && result.next?.cursor == nil { result.next = nil }
+        return result
+    }
+}
+
 private struct SourceRequest: Sendable {
     let source: DramaSource
     let page: SearchPage
     let keyword: String
     let timeout: TimeInterval
     let single: Bool
+    let registry: SourceHealthRegistry
+    let fetchPage: (@Sendable (DramaSource, String, Int, String?) async throws -> HGPage)?
 
     struct Response: Sendable {
         let status: SourceSearchStatus
-        var candidates: [SmartSearchRanker.Candidate] = []
+        var items: [HGSeries] = []
         var next: SearchPage?
         var health: Double = 0
         var error: Error?
@@ -544,6 +616,7 @@ private struct SourceRequest: Sendable {
 
     private func fetch() async throws -> HGPage {
         try Task.checkCancellation()
+        if let fetchPage { return try await fetchPage(source, keyword, page.number, page.cursor) }
         if source.pluginID != nil {
             return try await JSVideoProvider(source: source).search(keyword, page: page.number, cursor: page.cursor)
         }
@@ -589,7 +662,6 @@ private struct SourceRequest: Sendable {
 
     func run() async -> Response? {
         guard !Task.isCancelled else { return nil }
-        let registry = SourceHealthRegistry.shared
         let host = source.siteHost
         if !single, await registry.isCircuitOpen(host: host) {
             return Response(status: SourceSearchStatus(source: source, state: .circuitOpen))
@@ -605,11 +677,7 @@ private struct SourceRequest: Sendable {
             if value.hasMore, value.nextCursor == nil || value.nextCursor != page.cursor {
                 response.next = SearchPage(number: page.number + 1, cursor: value.nextCursor)
             }
-            let query = SmartSearchRanker.Query(keyword)
-            for item in value.items {
-                guard !Task.isCancelled else { return nil }
-                response.candidates.append(SmartSearchRanker.Candidate(item, query: query))
-            }
+            response.items = value.items
             response.health = await registry.score(for: host)
             return response
         case .failure(let error):
@@ -648,9 +716,25 @@ private struct SourceRequest: Sendable {
     private var allItems: [HGSeries] = []
     private var next: [DramaSource: SearchPage] = [:]
     private var health: [String: Double] = [:]
-    private var index: SmartSearchRanker.Index? = SmartSearchRanker.Index()
+    private var worker = SearchIndexWorker()
+    private var positions: [DramaSource: Int] = [:]
+    private var batch: [SourceRequest.Response] = []
+    private var flushTask: Task<Void, Never>?
+    private var rankTask: Task<Void, Never>?
+    private let registry: SourceHealthRegistry
+    private let fetchPage: (@Sendable (DramaSource, String, Int, String?) async throws -> HGPage)?
 
-    deinit { task?.cancel() }
+    init(registry: SourceHealthRegistry = .shared,
+         fetchPage: (@Sendable (DramaSource, String, Int, String?) async throws -> HGPage)? = nil) {
+        self.registry = registry
+        self.fetchPage = fetchPage
+    }
+
+    deinit {
+        task?.cancel()
+        flushTask?.cancel()
+        rankTask?.cancel()
+    }
 
     func start(query: String, sources: [DramaSource], scopeKey: String,
                perSourceTimeout: TimeInterval = 5.5, forceRefresh: Bool = false) {
@@ -668,7 +752,8 @@ private struct SourceRequest: Sendable {
         groups = []
         allItems = []
         flatItems = []
-        index = SmartSearchRanker.Index()
+        worker = SearchIndexWorker()
+        positions = Dictionary(uniqueKeysWithValues: targets.enumerated().map { ($0.element, $0.offset) })
         health = [:]
         next = [:]
         fromCache = false
@@ -708,16 +793,41 @@ private struct SourceRequest: Sendable {
     }
 
     func applyFiltersAndSort() {
-        // A cache hit normally just copies arrays. Only rebuild the transient
-        // gram index if the user changes filters or asks for a subsequent page.
-        ensureIndex()
-        groups = index?.ranked(pinned: Set(SourceGate.shared.pinnedSearchSources), health: health,
-                               sort: sortMode, filter: typeFilter) ?? []
-        flatItems = groups.flatMap(\.items)
+        rankTask?.cancel()
+        let pinned = Set(SourceGate.shared.pinnedSearchSources)
+        rankTask = Task(priority: .userInitiated) { [weak self, worker, allItems, keyword, health, sortMode, typeFilter] in
+            guard let result = await worker.rank(allItems, keyword: keyword, pinned: pinned, health: health,
+                                                 sort: sortMode, filter: typeFilter),
+                  !Task.isCancelled, let self else { return }
+            self.groups = result.0
+            self.flatItems = result.1
+            self.rankTask = nil
+            // Let the first hits render even if more batches arrived while ranking.
+            if self.allItems.count != allItems.count { self.applyFiltersAndSort() }
+        }
+    }
+
+    func stopSearching() {
+        // Preserve even the responses waiting for the next UI tick.
+        let needsRanking = rankTask != nil || !batch.isEmpty
+        flush(rank: false)
+        cancel()
+        next = [:]
+        hasMore = false
+        sourceStatuses = sourceStatuses.map { status in
+            guard case .pending = status.state else { return status }
+            return SourceSearchStatus(source: status.source, state: .failed("已停止"))
+        }
+        if needsRanking { applyFiltersAndSort() }
     }
 
     func cancel() {
         generation = UUID()
+        flushTask?.cancel()
+        flushTask = nil
+        batch.removeAll()
+        rankTask?.cancel()
+        rankTask = nil
         task?.cancel()
         task = nil
         pendingLoadMore = false
@@ -732,7 +842,8 @@ private struct SourceRequest: Sendable {
         localHits = []
         sourceStatuses = []
         allItems = []
-        index = nil
+        worker = SearchIndexWorker()
+        positions = [:]
         health = [:]
         next = [:]
         hasMore = false
@@ -744,15 +855,8 @@ private struct SourceRequest: Sendable {
     }
 
     private func request(for source: DramaSource, page: SearchPage) -> SourceRequest {
-        SourceRequest(source: source, page: page, keyword: keyword, timeout: timeout, single: explicitSingle)
-    }
-
-    private func ensureIndex() {
-        guard index == nil else { return }
-        let query = SmartSearchRanker.Query(keyword)
-        var rebuilt = SmartSearchRanker.Index()
-        for item in allItems { _ = rebuilt.insert(.init(item, query: query)) }
-        index = rebuilt
+        SourceRequest(source: source, page: page, keyword: keyword, timeout: timeout, single: explicitSingle,
+                      registry: registry, fetchPage: fetchPage)
     }
 
     private var milliseconds: Int {
@@ -766,59 +870,94 @@ private struct SourceRequest: Sendable {
         next = snapshot.next
         health = snapshot.health
         hasMore = entry.hasMore
-        index = nil
-        if snapshot.sort == sortMode, snapshot.filter == typeFilter,
-           snapshot.pinned == Set(SourceGate.shared.pinnedSearchSources) {
-            groups = snapshot.groups
-            flatItems = snapshot.flatItems
-        } else {
-            applyFiltersAndSort()
-        }
+        rankTask?.cancel()
+        rankTask = nil
         fromCache = true
         elapsedMs = milliseconds
-        isSearching = false
         task = nil
+        let pinned = Set(SourceGate.shared.pinnedSearchSources)
+        if snapshot.sort == sortMode, snapshot.filter == typeFilter, snapshot.pinned == pinned {
+            groups = snapshot.groups
+            flatItems = snapshot.flatItems
+            isSearching = false
+        } else {
+            isSearching = true
+            let token = generation
+            rankTask = Task(priority: .userInitiated) { [weak self, worker, allItems, keyword, health, sortMode, typeFilter] in
+                guard let result = await worker.rank(allItems, keyword: keyword, pinned: pinned, health: health,
+                                                     sort: sortMode, filter: typeFilter),
+                      !Task.isCancelled, let self, self.generation == token else { return }
+                self.groups = result.0
+                self.flatItems = result.1
+                self.rankTask = nil
+                self.isSearching = false
+            }
+        }
     }
 
     private func receive(_ response: SourceRequest.Response) {
-        let source = response.status.source
-        guard let position = sourceStatuses.firstIndex(where: { $0.source == source }) else { return }
-        sourceStatuses[position] = response.status
-        completedCount += 1
-        elapsedMs = milliseconds
-        health[source.rawValue] = response.health
-        var fresh: [HGSeries] = []
-        if !response.candidates.isEmpty {
-            ensureIndex()
-            for candidate in response.candidates where index?.insert(candidate) == true {
-                fresh.append(candidate.item)
+        batch.append(response)
+        if (allItems.isEmpty && !response.items.isEmpty) || batch.count >= 4 {
+            flush()
+        } else if flushTask == nil {
+            flushTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled else { return }
+                self?.flush()
             }
         }
-        // Stop providers that keep returning the same page without advancing.
-        let repeated = fresh.isEmpty && !response.candidates.isEmpty && response.next?.cursor == nil
-        next[source] = repeated ? nil : response.next
-        hasMore = !next.isEmpty
-        if !fresh.isEmpty {
-            allItems.append(contentsOf: fresh)
-            applyFiltersAndSort()
+    }
+
+    private func flush(rank: Bool = true) {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !batch.isEmpty else { return }
+        var statuses = sourceStatuses
+        let previousCount = allItems.count
+        for response in batch {
+            let source = response.status.source
+            guard let position = positions[source] else { continue }
+            statuses[position] = response.status
+            health[source.rawValue] = response.health
+            allItems.append(contentsOf: response.items)
+            next[source] = response.next
         }
+        sourceStatuses = statuses
+        completedCount += batch.count
+        batch.removeAll(keepingCapacity: true)
+        elapsedMs = milliseconds
+        hasMore = !next.isEmpty
+        if rank && rankTask == nil && previousCount != allItems.count { applyFiltersAndSort() }
     }
 
     private func run(_ requests: [SourceRequest], checkCache: Bool) {
         let token = generation
         let key = cacheKey
-        task = Task { [weak self] in
+        let pinned = Set(SourceGate.shared.pinnedSearchSources)
+        let deduplicator = SearchPageDeduplicator(previous: allItems)
+        task = Task { [weak self, worker, registry] in
             if checkCache, let (entry, snapshot) = await SearchResultCache.shared.restore(key: key) {
                 guard self?.generation == token, !Task.isCancelled else { return }
                 self?.restore(entry, snapshot)
                 return
             }
             guard self?.generation == token, !Task.isCancelled else { return }
+            let ordered: [SourceRequest]
+            if requests.first?.single == true {
+                ordered = requests
+            } else {
+                let metrics = await registry.snapshot()
+                ordered = await worker.ordered(requests, pinned: pinned, metrics: metrics)
+            }
+            guard !Task.isCancelled else { return }
+            let process = ProcessInfo.processInfo
+            let maxConcurrent = (process.isLowPowerModeEnabled ||
+                process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue) ? 3 : 6
             var firstError: Error?
             var succeeded = false
             await withTaskGroup(of: SourceRequest.Response?.self) { group in
-                var pending = requests.makeIterator()
-                for _ in 0..<min(12, requests.count) {
+                var pending = ordered.makeIterator()
+                for _ in 0..<min(maxConcurrent, ordered.count) {
                     if let request = pending.next() { group.addTask { await request.run() } }
                 }
                 for await response in group {
@@ -830,10 +969,18 @@ private struct SourceRequest: Sendable {
                     guard let response else { continue }
                     if case .success = response.status.state { succeeded = true }
                     if firstError == nil { firstError = response.error }
-                    self?.receive(response)
+                    let unique = await deduplicator.unique(response)
+                    guard !Task.isCancelled, self?.generation == token else { break }
+                    self?.receive(unique)
                 }
             }
             guard let self, self.generation == token, !Task.isCancelled else { return }
+            self.flush()
+            // A filter change can replace the task while the final page is ranking.
+            while let ranking = self.rankTask {
+                await ranking.value
+                guard self.generation == token, !Task.isCancelled else { return }
+            }
             self.elapsedMs = self.milliseconds
             if succeeded {
                 let entry = SearchResultCache.CachedEntry(items: self.allItems, statuses: self.sourceStatuses,

@@ -124,8 +124,15 @@ final class SourceGate: ObservableObject {
         guard s.source == .telegram else { return isVisible(s.source) }
         return !(s.tags.contains(TGVideoProvider.adultTag)) || showAdultChannels
     }
-    /// Sources offered in the search tab strip (installed video/shortdrama plugins + CMS sites).
-    var searchSources: [DramaSource] { visibleSites }
+    /// Keep the configured order, appending eligible VOD sites from the active TVBox repo.
+    var searchSources: [DramaSource] {
+        var sources = visibleSites
+        if showTVBoxTab && TVBoxStore.shared.loaded {
+            sources += TVBoxStore.shared.searchableDramaSources(unlocked: unlocked)
+        }
+        var seen = Set<DramaSource>()
+        return sources.filter { seen.insert($0).inserted }
+    }
 
     var showAdultChannels: Bool { unlocked && adultChannels }
     var showAdultManga: Bool { unlocked && adultManga }

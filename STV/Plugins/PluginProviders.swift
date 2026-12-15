@@ -388,18 +388,18 @@ struct JSComicProvider: MangaProvider {
         return dec > inc ? Array(list.reversed()) : list
     }
 
+    private static let chapterPatterns = [
+        "第\\s*(\\d+(?:\\.\\d+)?)",
+        "(?:ch(?:apter)?|ep(?:isode)?|vol)\\.?\\s*(\\d+(?:\\.\\d+)?)",
+        "(\\d+(?:\\.\\d+)?)\\s*[话話章回卷集]",
+        "^\\s*(\\d+(?:\\.\\d+)?)\\b",
+    ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+
     private static func extractChapterNumber(_ title: String) -> Double? {
-        let patterns = [
-            "第\\s*(\\d+(?:\\.\\d+)?)",
-            "(?:ch(?:apter)?|ep(?:isode)?|vol)\\.?\\s*(\\d+(?:\\.\\d+)?)",
-            "(\\d+(?:\\.\\d+)?)\\s*[话話章回卷集]",
-            "^\\s*(\\d+(?:\\.\\d+)?)\\b",
-        ]
         let ns = title as NSString
         let range = NSRange(location: 0, length: ns.length)
-        for pat in patterns {
-            if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
-               let m = rx.firstMatch(in: title, range: range),
+        for rx in chapterPatterns {
+            if let m = rx.firstMatch(in: title, range: range),
                m.numberOfRanges > 1 {
                 let r = m.range(at: 1)
                 if r.location != NSNotFound, let v = Double(ns.substring(with: r)) {
@@ -437,7 +437,13 @@ struct JSComicProvider: MangaProvider {
 
 struct JSVideoProvider: SiteProvider {
     let source: DramaSource
-    var pluginID: String { source.pluginID ?? "" }
+    let pluginID: String
+
+    init(source: DramaSource) {
+        self.source = source
+        pluginID = source.pluginID ?? ""
+    }
+
     static let homeID = "__home"
 
     var categories: [SiteCategory] {
@@ -480,18 +486,41 @@ struct JSVideoProvider: SiteProvider {
                       nextOffset: nextOff, nextCursor: nextCur, sessionId: sess)
     }
 
-    func list(_ c: SiteCategory, page p: Int) async throws -> HGPage {
-        if c.id == Self.homeID || c.id.isEmpty {
-            if p > 1 { return HGPage(items: [], hasMore: false) }
-            let r = try await PluginRuntime.call(pluginID, "home", [:])
+    private struct ListRequest: Hashable {
+        let plugin: String
+        let version: Date?
+        let category: String
+        let page: Int
+    }
+    private static let lists = ProviderFlights<ListRequest, HGPage>()
+
+    // Nonisolated async providers parse runtime output on the generic executor.
+    nonisolated func list(_ c: SiteCategory, page p: Int) async throws -> HGPage {
+        let home = c.id == Self.homeID || c.id.isEmpty
+        if home && p > 1 { return HGPage(items: [], hasMore: false) }
+        let version = PluginStore.snapshot(pluginID)?.updatedAt
+        let key = ListRequest(plugin: pluginID, version: version, category: home ? "" : c.id, page: home ? 1 : p)
+        return try await Self.lists.run(key) {
+            if !home { return try await self.category(c.id, page: p) }
+            let r = try await PluginRuntime.call(self.pluginID, "home", [:])
             let cats = PluginOut.categories((r as? [String: Any])?["categories"])
-            let id = pluginID
-            await MainActor.run { PluginStore.shared.cacheCategories(id, cats) }
-            if let items = (r as? [String: Any])?["items"] as? [Any], !items.isEmpty { return page(r, 1) }
+            let id = self.pluginID
+            if PluginStore.snapshot(id)?.cachedCategories != cats {
+                await MainActor.run {
+                    guard PluginStore.snapshot(id)?.updatedAt == version else { return }
+                    PluginStore.shared.cacheCategories(id, cats)
+                }
+            }
+            if let items = (r as? [String: Any])?["items"] as? [Any], !items.isEmpty { return self.page(r, 1) }
             guard let first = cats.first else { return HGPage(items: [], hasMore: false) }
-            return page(try await PluginRuntime.call(pluginID, "category", ["id": first.id, "page": 1, "filters": [String: String]()]), 1)
+            let fallback = ListRequest(plugin: id, version: version, category: first.id, page: 1)
+            guard fallback != key else { return HGPage(items: [], hasMore: false) }
+            return try await Self.lists.run(fallback) { try await self.category(first.id, page: 1) }
         }
-        return page(try await PluginRuntime.call(pluginID, "category", ["id": c.id, "page": p, "filters": [String: String]()]), p)
+    }
+
+    private func category(_ id: String, page p: Int) async throws -> HGPage {
+        page(try await PluginRuntime.call(pluginID, "category", ["id": id, "page": p, "filters": [String: String]()]), p)
     }
 
     /// Board paging supporting both page-number plugins and offset/sessionId rank plugins (e.g. Hongguo).
@@ -622,13 +651,13 @@ struct JSVideoProvider: SiteProvider {
         try await search(q, page: p, cursor: nil)
     }
 
-    func search(_ q: String, page p: Int, cursor: String?) async throws -> HGPage {
+    nonisolated func search(_ q: String, page p: Int, cursor: String?) async throws -> HGPage {
         var arg: [String: Any] = ["keyword": q, "page": p]
         if let cursor, !cursor.isEmpty { arg["cursor"] = cursor }
         return page(try await PluginRuntime.call(pluginID, "search", arg), p)
     }
 
-    func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
+    nonisolated func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
         let o = try await PluginRuntime.call(pluginID, "detail", ["id": s.seriesId]) as? [String: Any] ?? [:]
         let title = PluginOut.s(o["title"], max: 200).nonEmptyOr(s.title)
         let tags = PluginOut.strings(o["tags"])

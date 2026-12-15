@@ -6,6 +6,7 @@ import SwiftUI
 /// reordering uses 1-tap ↑ / ↓ / 置顶 buttons or the dedicated trailing ≡ drag handle.
 struct HomeSourceOrderRows: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
     let sources: [HomeSource]
     let onChange: ([HomeSource]) -> Void
     var onPinToTop: ((HomeSource) -> Void)? = nil
@@ -19,10 +20,12 @@ struct HomeSourceOrderRows: View {
     private let rowHeight: CGFloat = 50
 
     var body: some View {
+        let lightweight = thermal.prefersLightweightSurface
+        let lastIdx = sources.count - 1
         VStack(spacing: 0) {
-            ForEach(sources, id: \.id) { item in
-                let idx = sources.firstIndex(where: { $0.id == item.id }) ?? 0
+            ForEach(Array(sources.enumerated()), id: \.element.id) { idx, item in
                 let isDragging = draggingKey == item.key
+                let showDragShadow = isDragging && !lightweight
                 HStack(spacing: 8) {
                     Text("\(idx + 1)")
                         .dsFont(12, .bold, relativeTo: .caption)
@@ -70,9 +73,9 @@ struct HomeSourceOrderRows: View {
                         .strokeBorder(isDragging ? STVTheme.accent.opacity(0.85) : Color.clear, lineWidth: 1.5)
                 )
                 .overlay(alignment: .bottom) {
-                    if !isDragging && idx < sources.count - 1 { Hairline().padding(.leading, 40) }
+                    if !isDragging && idx < lastIdx { Hairline().padding(.leading, 40) }
                 }
-                .shadow(color: isDragging ? Color.black.opacity(0.24) : .clear, radius: 10, y: 4)
+                .shadow(color: showDragShadow ? Color.black.opacity(0.18) : .clear, radius: showDragShadow ? 4 : 0, y: showDragShadow ? 2 : 0)
                 .scaleEffect(isDragging ? 1.02 : 1.0)
                 .offset(y: isDragging ? dragOffsetY : 0)
                 .zIndex(isDragging ? 10 : 0)
@@ -159,6 +162,7 @@ struct HomeSourceOrderRows: View {
 /// with 1-tap pin-to-top and smooth drag-to-reorder via the trailing ≡ handle.
 struct HomeTopEntryOrderRows: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
     let entries: [HomeTopEntry]
     let isUnlocked: (HomeFolder) -> Bool
     let onChange: ([HomeTopEntry]) -> Void
@@ -173,10 +177,12 @@ struct HomeTopEntryOrderRows: View {
     private let rowHeight: CGFloat = 52
 
     var body: some View {
+        let lightweight = thermal.prefersLightweightSurface
+        let lastIdx = entries.count - 1
         VStack(spacing: 0) {
-            ForEach(entries, id: \.token) { entry in
-                let idx = entries.firstIndex(where: { $0.token == entry.token }) ?? 0
+            ForEach(Array(entries.enumerated()), id: \.element.token) { idx, entry in
                 let isDragging = draggingToken == entry.token
+                let showDragShadow = isDragging && !lightweight
                 HStack(spacing: 8) {
                     Text("\(idx + 1)")
                         .dsFont(12, .bold, relativeTo: .caption)
@@ -253,9 +259,9 @@ struct HomeTopEntryOrderRows: View {
                         .strokeBorder(isDragging ? STVTheme.accent.opacity(0.85) : Color.clear, lineWidth: 1.5)
                 )
                 .overlay(alignment: .bottom) {
-                    if !isDragging && idx < entries.count - 1 { Hairline().padding(.leading, 40) }
+                    if !isDragging && idx < lastIdx { Hairline().padding(.leading, 40) }
                 }
-                .shadow(color: isDragging ? Color.black.opacity(0.24) : .clear, radius: 10, y: 4)
+                .shadow(color: showDragShadow ? Color.black.opacity(0.18) : .clear, radius: showDragShadow ? 4 : 0, y: showDragShadow ? 2 : 0)
                 .scaleEffect(isDragging ? 1.02 : 1.0)
                 .offset(y: isDragging ? dragOffsetY : 0)
                 .zIndex(isDragging ? 10 : 0)
@@ -552,6 +558,7 @@ private struct HomeHeroSection: View {
     @State private var index = 0
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
     var body: some View {
         let picks = Array(feed.items.prefix(Self.count))
         let gutter = layout.pagePadding
@@ -739,30 +746,60 @@ private struct PluginEditorialFeed: View {
     let source: DramaSource
     let pluginID: String
     let isPrimary: Bool
-    @ObservedObject private var pluginStore = PluginStore.shared
     @ObservedObject private var boardCache = BoardCache.shared
+    @State private var cachedCategories: [PluginCategory]
+    @State private var cachedTabs: [PluginSubTab]
+    @State private var pluginFingerprint: String
     @State private var selectedTabID = ""
     @State private var bootstrapped = false
     @State private var bootstrapError: Error?
     @Environment(\.layoutMetrics) private var layout
     private var gutter: CGFloat { layout.pagePadding }
 
-    private var cachedCategories: [PluginCategory] {
-        pluginStore.plugin(pluginID)?.cachedCategories ?? []
+    init(source: DramaSource, pluginID: String, isPrimary: Bool) {
+        self.source = source
+        self.pluginID = pluginID
+        self.isPrimary = isPrimary
+        let snap = PluginStore.snapshot(pluginID)
+        let cats = snap?.cachedCategories ?? []
+        _cachedCategories = State(initialValue: cats)
+        _cachedTabs = State(initialValue: PluginSubTab.build(source: source, pluginID: pluginID, categories: cats))
+        _pluginFingerprint = State(initialValue: Self.makeFingerprint(snap))
     }
 
-    private var tabs: [PluginSubTab] {
-        PluginSubTab.build(source: source, pluginID: pluginID, categories: cachedCategories)
+    @MainActor
+    private static let pluginRevisionPublisher: AnyPublisher<Int, Never> =
+        PluginStore.shared.$revision.dropFirst().eraseToAnyPublisher()
+
+    private static func makeFingerprint(_ rec: InstalledPlugin?) -> String {
+        let version = rec?.manifest.version ?? ""
+        let updatedAt = rec?.updatedAt.timeIntervalSince1970 ?? 0
+        return "\(version):\(updatedAt)"
     }
 
-    private var activeTab: PluginSubTab? {
-        if let found = tabs.first(where: { $0.id == selectedTabID }) { return found }
-        return tabs.first
+    private func syncPluginState() {
+        let rec = PluginStore.shared.plugin(pluginID)
+        let nextFingerprint = Self.makeFingerprint(rec)
+        let nextCats = rec?.cachedCategories ?? []
+        if nextFingerprint != pluginFingerprint {
+            pluginFingerprint = nextFingerprint
+        }
+        if nextCats != cachedCategories {
+            cachedCategories = nextCats
+            let nextTabs = PluginSubTab.build(source: source, pluginID: pluginID, categories: nextCats)
+            if nextTabs != cachedTabs {
+                cachedTabs = nextTabs
+            }
+        } else if cachedTabs.isEmpty && !nextCats.isEmpty {
+            cachedTabs = PluginSubTab.build(source: source, pluginID: pluginID, categories: nextCats)
+        }
     }
 
     var body: some View {
+        let tabs = cachedTabs
+        let current = tabs.first(where: { $0.id == selectedTabID }) ?? tabs.first
         Group {
-            if !tabs.isEmpty, let current = activeTab {
+            if !tabs.isEmpty, let current {
                 editorialScroll(tabs: tabs, current: current)
             } else if !bootstrapped && cachedCategories.isEmpty {
                 bootstrapSkeleton
@@ -776,16 +813,18 @@ private struct PluginEditorialFeed: View {
                 DynamicSiteFeed(source: source, isPrimary: isPrimary)
             }
         }
+        .onReceive(Self.pluginRevisionPublisher) { _ in
+            syncPluginState()
+        }
         .task(id: bootstrapTaskKey) {
+            syncPluginState()
             await bootstrap(force: cachedCategories.isEmpty)
         }
     }
 
     /// 插件版本或榜单缓存版本变化时重新走一遍首屏引导：同步恢复换了插件内容也要重取。
     private var bootstrapTaskKey: String {
-        let version = pluginStore.plugin(pluginID)?.manifest.version ?? ""
-        let updatedAt = pluginStore.plugin(pluginID)?.updatedAt.timeIntervalSince1970 ?? 0
-        return "\(pluginID):\(version):\(updatedAt):\(boardCache.revision)"
+        "\(pluginID):\(pluginFingerprint):\(boardCache.revision)"
     }
 
     private var bootstrapSkeleton: some View {
@@ -872,7 +911,8 @@ private struct PluginEditorialFeed: View {
         bootstrapError = nil
         do {
             let p = try await JSVideoProvider(source: source).list(SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID), page: 1)
-            let built = PluginSubTab.build(source: source, pluginID: pluginID, categories: cachedCategories)
+            syncPluginState()
+            let built = cachedTabs
             if let firstBoard = built.first?.boards.first, !p.items.isEmpty {
                 BoardCache.shared.feed(firstBoard).seed(p.items)
             }
@@ -883,9 +923,17 @@ private struct PluginEditorialFeed: View {
     }
 }
 
-private struct FeedScrollTopOffsetKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+/// Quantized scroll-threshold state for the back-to-top button so continuous scroll pixels
+/// never fire 120Hz SwiftUI preference propagation up the ScrollView tree.
+private enum FeedBackToTopZone: Int, Equatable {
+    case hide = -1
+    case hold = 0
+    case show = 1
+}
+
+private struct FeedScrollBackToTopZoneKey: PreferenceKey {
+    static let defaultValue: FeedBackToTopZone = .hide
+    static func reduce(value: inout FeedBackToTopZone, nextValue: () -> FeedBackToTopZone) { value = nextValue() }
 }
 
 /// CMS / flat JS plugin home: every returned category is a selectable module, with PosterHero & ContinueWatching on the default portrait tab.
@@ -909,6 +957,7 @@ private struct DynamicSiteFeed: View {
     @State private var filterGeneration = 0
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
 
     private var supportsFilterPanel: Bool {
         guard let pid = source.pluginID else { return false }
@@ -928,7 +977,9 @@ private struct DynamicSiteFeed: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Color.clear.frame(height: 1)
                         .background(GeometryReader { geo in
-                            Color.clear.preference(key: FeedScrollTopOffsetKey.self, value: geo.frame(in: .named("dynamic.scroll")).minY)
+                            let minY = geo.frame(in: .named("dynamic.scroll")).minY
+                            let zone: FeedBackToTopZone = minY < -360 ? .show : (minY > -160 ? .hide : .hold)
+                            Color.clear.preference(key: FeedScrollBackToTopZoneKey.self, value: zone)
                         })
                         .id("dynamic.top")
                     if categories.count > 1 || supportsFilterPanel { chips }
@@ -966,10 +1017,15 @@ private struct DynamicSiteFeed: View {
                 .compatScrollContent()
             }
             .coordinateSpace(name: "dynamic.scroll")
-            .onPreferenceChange(FeedScrollTopOffsetKey.self) { minY in
-                let next = minY < -360 ? true : (minY > -160 ? false : showBackToTop)
+            .onPreferenceChange(FeedScrollBackToTopZoneKey.self) { zone in
+                let next: Bool
+                switch zone {
+                case .show: next = true
+                case .hide: next = false
+                case .hold: return
+                }
                 if next != showBackToTop {
-                    withAnimation(DS.select) { showBackToTop = next }
+                    withAnimation(DS.motion(DS.select, reduce: reduceMotion || thermal.prefersLightweightSurface)) { showBackToTop = next }
                 }
             }
             .scrollIndicators(.hidden)
@@ -979,9 +1035,10 @@ private struct DynamicSiteFeed: View {
             .compatOnChange(of: boardCache.revision) { _ in Task { await refresh() } }
             .overlay(alignment: .bottomTrailing) {
                 if showBackToTop {
+                    let lightweightMotion = reduceMotion || thermal.prefersLightweightSurface
                     Button {
                         DS.tick()
-                        withAnimation(DS.motion(.easeOut(duration: 0.28), reduce: reduceMotion)) { proxy.scrollTo("dynamic.top", anchor: .top) }
+                        withAnimation(DS.motion(.easeOut(duration: 0.28), reduce: lightweightMotion)) { proxy.scrollTo("dynamic.top", anchor: .top) }
                     } label: {
                         Image(systemName: "arrow.up.to.line")
                             .font(.system(size: 16, weight: .semibold))
@@ -993,7 +1050,7 @@ private struct DynamicSiteFeed: View {
                     .buttonStyle(GlassPress())
                     .accessibilityLabel("返回顶部")
                     .accessibilityIdentifier("home.dynamic.backToTop")
-                    .transition(DS.transition(.scale(scale: 0.82).combined(with: .opacity), reduce: reduceMotion))
+                    .transition(DS.transition(.scale(scale: 0.82).combined(with: .opacity), reduce: lightweightMotion))
                     .padding(.trailing, 18).padding(.bottom, 24)
                 }
             }
@@ -1122,7 +1179,7 @@ private struct DynamicSiteFeed: View {
             .padding(.top, 12).padding(.leading, 14)
             .dsCard(18)
             .padding(.horizontal, layout.pagePadding)
-            .transition(.opacity.combined(with: .move(edge: .top)))
+            .transition(DS.transition(.opacity.combined(with: .move(edge: .top)), reduce: reduceMotion || thermal.prefersLightweightSurface))
         } else if let err = filterPanelError {
             ErrorStateView(error: err) { Task { await loadInlineFilterPanel() } }
                 .padding(.horizontal, layout.pagePadding)
@@ -1178,7 +1235,7 @@ private struct DynamicSiteFeed: View {
         do {
             let fresh = try await JSVideoProvider(source: source).filterPanel(genre: g)
             guard gen == filterGeneration, g == (filterSelected["genre"] ?? "") else { return }
-            withAnimation(DS.panel) { filterPanelData = fresh }
+            withAnimation(DS.motion(DS.panel, reduce: reduceMotion || thermal.prefersLightweightSurface)) { filterPanelData = fresh }
         } catch {
             if gen == filterGeneration { filterPanelError = error }
         }

@@ -40,6 +40,35 @@ struct FavoritesMeta: Codable, Equatable {
     var clearedAt: Int64 = 0
 }
 
+/// Serial commits preserve ordering. Per-key generations discard superseded snapshots
+/// without holding the lock during encoding or disk I/O. Only the main actor submits work.
+final class StoreJSONWriter: @unchecked Sendable {
+    static let shared = StoreJSONWriter()
+    private let queue = DispatchQueue(label: "stv.store.json", qos: .utility)
+    private let lock = NSLock()
+    private var generations: [String: UUID] = [:]
+
+    @MainActor func save<T: Encodable & Sendable>(_ value: T, _ key: String, file: URL? = nil) {
+        let stamp = UUID()
+        lock.withLock { generations[key] = stamp }
+        queue.async { [self] in
+            guard lock.withLock({ generations[key] == stamp }),
+                  let data = try? JSONEncoder().encode(value),
+                  lock.withLock({ generations[key] == stamp }) else { return }
+            if let file { try? data.write(to: file, options: .atomic) }
+            else { UserDefaults.standard.set(data, forKey: key) }
+        }
+    }
+
+    /// Workers never wait on the main actor, including during synchronous backup and teardown.
+    @MainActor func flush() { queue.sync {} }
+
+    @MainActor func invalidate(prefixes: [String]) {
+        lock.withLock { generations = generations.filter { entry in !prefixes.contains { entry.key.hasPrefix($0) } } }
+        flush()
+    }
+}
+
 /// Local-only watch history + favorites, persisted as JSON in UserDefaults.
 @MainActor
 final class LibraryStore: ObservableObject {
@@ -52,8 +81,7 @@ final class LibraryStore: ObservableObject {
     private(set) var progressMeta: WatchHistoryMeta = WatchHistoryMeta()
     private var live: [String: WatchProgress] = [:]
     private var persistTask: Task<Void, Never>?
-    /// Bumped by every direct write, so a background encode that started earlier never overwrites it.
-    private var writes = 0
+    private let writer = StoreJSONWriter.shared
     /// Every favorite incl. hidden sources; UI reads `favorites`, which hides locked/disabled sites.
     @Published private(set) var allFavorites: [HGSeries] = []
     private(set) var favoritesMeta: FavoritesMeta = FavoritesMeta()
@@ -80,6 +108,9 @@ final class LibraryStore: ObservableObject {
     func record(_ s: HGSeries, index: Int, ep: Int, seconds: Double, duration: Double) {
         guard seconds.isFinite, seconds >= 0 else { return }
         let old = progress(for: s)
+        let validDuration = duration.isFinite ? duration : 0
+        if let old, old.series == s, old.episodeIndex == index, old.episodeNumber == ep,
+           old.seconds == seconds, old.duration == validDuration { return }
         let psid = Self.portableSid(for: s)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let delTs = progressMeta.deleted[psid] ?? 0
@@ -89,7 +120,7 @@ final class LibraryStore: ObservableObject {
             save(progressMeta, "stv.progressMeta")
         }
         live[s.id] = WatchProgress(series: s, episodeIndex: index, episodeNumber: ep, seconds: seconds,
-                                   duration: duration.isFinite ? duration : 0,
+                                   duration: validDuration,
                                    updatedAt: Date(timeIntervalSince1970: Double(stampMs) / 1000.0))
         if old == nil || old?.episodeIndex != index { publish() }
         persistSoon()
@@ -97,16 +128,18 @@ final class LibraryStore: ObservableObject {
 
     /// The player closed or the app went to the background: make the latest samples visible and durable.
     func flush() {
-        guard !live.isEmpty || persistTask != nil else { return }
-        publish()
-        saveProgress()
+        if !live.isEmpty || persistTask != nil {
+            publish()
+            saveProgress()
+        }
+        writer.flush()
     }
 
     private func saveProgress() {
-        writes += 1
         persistTask?.cancel(); persistTask = nil
         trimProgressMeta()
-        save(progress, "stv.progress")
+        let snapshot = live.isEmpty ? progress : progress.merging(live) { $1 }
+        save(snapshot, "stv.progress")
         save(progressMeta, "stv.progressMeta")
     }
 
@@ -123,9 +156,7 @@ final class LibraryStore: ObservableObject {
             guard let self, !Task.isCancelled else { return }
             self.persistTask = nil
             let snapshot = self.progress.merging(self.live) { $1 }
-            let stamp = self.writes
-            let data = await Task.detached(priority: .utility) { try? JSONEncoder().encode(snapshot) }.value
-            if let data, stamp == self.writes { self.d.set(data, forKey: "stv.progress") }
+            self.save(snapshot, "stv.progress")
         }
     }
 
@@ -133,8 +164,10 @@ final class LibraryStore: ObservableObject {
     func merge(_ list: [WatchProgress]) {
         let new = list.filter { progress(for: $0.series) == nil }
         guard !new.isEmpty else { return }
-        publish()
-        for p in new { progress[p.id] = p }
+        var next = progress.merging(live) { $1 }
+        live.removeAll()
+        for p in new { next[p.id] = p }
+        progress = next
         saveProgress()
     }
 
@@ -145,7 +178,7 @@ final class LibraryStore: ObservableObject {
         let psid = Self.portableSid(for: s)
         progressMeta.deleted[psid] = max(nowMs, existingMs + 1, (progressMeta.deleted[psid] ?? 0) + 1)
         live[s.id] = nil
-        progress[s.id] = nil
+        if progress[s.id] != nil { progress[s.id] = nil }
         saveProgress()
     }
 
@@ -157,11 +190,12 @@ final class LibraryStore: ObservableObject {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let maxVisibleMs = visible.map { Int64(($0.updatedAt.timeIntervalSince1970 * 1000.0).rounded()) }.max() ?? 0
         let clearTs = max(nowMs, maxVisibleMs + 1, progressMeta.clearedAt + 1)
+        let removed = Set(visible.map(\.id))
         for p in visible {
             let psid = Self.portableSid(for: p.series)
             progressMeta.deleted[psid] = max(clearTs, (progressMeta.deleted[psid] ?? 0) + 1)
-            progress[p.series.id] = nil
         }
+        progress = progress.filter { !removed.contains($0.key) }
         // Only advance global clearedAt when no hidden/locked items were preserved.
         if progress.isEmpty {
             progressMeta.clearedAt = clearTs
@@ -183,7 +217,7 @@ final class LibraryStore: ObservableObject {
             preferIncomingSyntheticOrder: true,
             restoreCleared: restoreCleared
         )
-        progress = merged
+        if progress != merged { progress = merged }
         progressMeta = mergedMeta
         saveProgress()
         return merged.keys.filter { incomingIds.contains($0) }.count
@@ -194,19 +228,17 @@ final class LibraryStore: ObservableObject {
     func toggleFavorite(_ s: HGSeries) {
         let psid = Self.portableSid(for: s)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        let nowFavorite: Bool
-        if isFavorite(s) {
+        let nowFavorite = !isFavorite(s)
+        if !nowFavorite {
             let prevAdded = favoritesMeta.added[psid] ?? 0
             allFavorites.removeAll { $0.id == s.id }
             favoritesMeta.added.removeValue(forKey: psid)
             favoritesMeta.deleted[psid] = max(nowMs, prevAdded + 1, (favoritesMeta.deleted[psid] ?? 0) + 1)
-            nowFavorite = false
         } else {
             let prevDel = max(favoritesMeta.deleted[psid] ?? 0, favoritesMeta.clearedAt)
             allFavorites.insert(s, at: 0)
             favoritesMeta.added[psid] = max(nowMs, prevDel + 1)
             favoritesMeta.deleted.removeValue(forKey: psid)
-            nowFavorite = true
         }
         saveFavoritesState()
         if let pid = s.source.pluginID {
@@ -218,7 +250,7 @@ final class LibraryStore: ObservableObject {
         let psid = Self.portableSid(for: s)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let prevAdded = favoritesMeta.added[psid] ?? 0
-        allFavorites.removeAll { $0.id == s.id }
+        if isFavorite(s) { allFavorites.removeAll { $0.id == s.id } }
         favoritesMeta.added.removeValue(forKey: psid)
         favoritesMeta.deleted[psid] = max(nowMs, prevAdded + 1, (favoritesMeta.deleted[psid] ?? 0) + 1)
         saveFavoritesState()
@@ -244,13 +276,13 @@ final class LibraryStore: ObservableObject {
             incomingItems: seriesList,
             incomingMeta: FavoritesMeta(added: addedMap, deleted: [:], clearedAt: 0)
         )
-        allFavorites = merged
+        if allFavorites != merged { allFavorites = merged }
         favoritesMeta = mergedMeta
         saveFavoritesState()
     }
 
     func removeFavorites(_ ids: Set<String>) {
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty, allFavorites.contains(where: { ids.contains($0.id) }) else { return }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         for s in allFavorites where ids.contains(s.id) {
             let psid = Self.portableSid(for: s)
@@ -302,8 +334,8 @@ final class LibraryStore: ObservableObject {
     func addSearch(_ q: String) {
         let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
         let now = Int64(Date().timeIntervalSince1970 * 1000.0)
-        searchHistory.removeAll { $0 == t }; searchHistory.insert(t, at: 0)
-        searchHistory = Array(searchHistory.prefix(10))
+        let next = [t] + Array(searchHistory.filter { $0 != t }.prefix(9))
+        if searchHistory != next { searchHistory = next }
         searchHistoryMeta.added[t] = now
         searchHistoryMeta.deleted.removeValue(forKey: t)
         trimSearchMeta()
@@ -312,7 +344,8 @@ final class LibraryStore: ObservableObject {
     func removeSearch(_ q: String) {
         let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
         let now = Int64(Date().timeIntervalSince1970 * 1000.0)
-        searchHistory.removeAll { $0 == q || $0.trimmingCharacters(in: .whitespacesAndNewlines) == t }
+        let next = searchHistory.filter { $0.trimmingCharacters(in: .whitespacesAndNewlines) != t }
+        if next != searchHistory { searchHistory = next }
         searchHistoryMeta.added.removeValue(forKey: q)
         searchHistoryMeta.added.removeValue(forKey: t)
         searchHistoryMeta.deleted[t] = now
@@ -325,7 +358,7 @@ final class LibraryStore: ObservableObject {
             let t = item.trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty { searchHistoryMeta.deleted[t] = now }
         }
-        searchHistory = []
+        if !searchHistory.isEmpty { searchHistory = [] }
         searchHistoryMeta.added.removeAll()
         searchHistoryMeta.clearedAt = now
         trimSearchMeta()
@@ -387,7 +420,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func reloadFromDefaults() {
-        writes += 1
+        writer.invalidate(prefixes: ["stv.progress", "stv.favorites", "stv.searchHistory"])
         persistTask?.cancel()
         persistTask = nil
         live.removeAll()
@@ -401,7 +434,7 @@ final class LibraryStore: ObservableObject {
 
     /// Test helper: clears local library data AND deletion tombstones to simulate a genuine fresh install.
     func resetAllForFreshInstallTest() {
-        writes += 1
+        writer.invalidate(prefixes: ["stv.progress", "stv.favorites", "stv.searchHistory"])
         persistTask?.cancel()
         persistTask = nil
         live.removeAll()
@@ -409,7 +442,7 @@ final class LibraryStore: ObservableObject {
         progressMeta = WatchHistoryMeta()
         allFavorites = []
         favoritesMeta = FavoritesMeta()
-        searchHistory = []
+        if !searchHistory.isEmpty { searchHistory = [] }
         searchHistoryMeta = SearchHistoryMeta()
         for k in ["stv.progress", "stv.progressMeta", "stv.favorites", "stv.favoritesMeta", "stv.searchHistory", "stv.searchHistoryMeta"] {
             d.removeObject(forKey: k)
@@ -705,7 +738,7 @@ final class LibraryStore: ObservableObject {
     }
 
     private func load<T: Decodable>(_ k: String) -> T? { d.data(forKey: k).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
-    private func save<T: Encodable>(_ v: T, _ k: String) { if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: k) } }
+    private func save<T: Encodable & Sendable>(_ v: T, _ k: String) { writer.save(v, k) }
 }
 
 /// Local release-date reminder scheduler for upcoming / reserved series (e.g. Hongguo next season).
@@ -793,8 +826,6 @@ final class UpcomingNotifier: ObservableObject {
     }
 
     private func persist() {
-        if let d = try? JSONEncoder().encode(entries) {
-            UserDefaults.standard.set(d, forKey: storageKey)
-        }
+        StoreJSONWriter.shared.save(entries, storageKey)
     }
 }

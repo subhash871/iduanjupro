@@ -334,6 +334,39 @@ struct CodaSectionHeader<Trailing: View>: View {
     }
 }
 
+// MARK: - Thermal & Low Power Animation Gate (Prevents Hidden Background/Warm GPU Loops)
+
+@MainActor
+private final class CodaThermalAnimationGate: ObservableObject {
+    static let shared = CodaThermalAnimationGate()
+
+    @Published private(set) var isConstrained: Bool
+
+    private init() {
+        isConstrained = Self.evaluate()
+        let nc = NotificationCenter.default
+        for name in [ProcessInfo.thermalStateDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refresh()
+                }
+            }
+        }
+    }
+
+    nonisolated static func evaluate() -> Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled || info.thermalState != .nominal
+    }
+
+    private func refresh() {
+        let next = Self.evaluate()
+        if next != isConstrained {
+            isConstrained = next
+        }
+    }
+}
+
 // MARK: - Animated 4-Bar Equalizer Indicator (Coda PlayingIndicator: 4 bars × 2.5pt)
 
 struct CodaPlayingEqualizer: View {
@@ -341,7 +374,20 @@ struct CodaPlayingEqualizer: View {
     var color: Color = CodaTheme.accent
     var height: CGFloat = 14
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.rootTabActive) private var rootTabActive
+    @ObservedObject private var thermalGate = CodaThermalAnimationGate.shared
+    @State private var isAnimating = false
     @State private var phase = false
+
+    private var shouldAnimate: Bool {
+        active
+            && rootTabActive
+            && scenePhase == .active
+            && !reduceMotion
+            && !thermalGate.isConstrained
+            && !CodaThermalAnimationGate.evaluate()
+    }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 2.0) {
@@ -352,26 +398,45 @@ struct CodaPlayingEqualizer: View {
         }
         .frame(width: 16, height: height, alignment: .bottom)
         .opacity(active ? 1.0 : 0.62)
-        .onAppear {
-            guard active && !reduceMotion else { return }
+        .task(id: shouldAnimate) {
+            guard shouldAnimate else {
+                stopAnimation()
+                return
+            }
+            await Task.yield()
+            guard !Task.isCancelled, shouldAnimate, !CodaThermalAnimationGate.evaluate() else { return }
+            isAnimating = true
             phase = true
         }
-        .compatOnChange(of: active) { nowActive in
-            phase = nowActive && !reduceMotion
+        .compatOnChange(of: shouldAnimate) { allow in
+            if !allow { stopAnimation() }
+        }
+        .onDisappear {
+            stopAnimation()
+        }
+    }
+
+    private func stopAnimation() {
+        guard isAnimating || phase else { return }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            isAnimating = false
+            phase = false
         }
     }
 
     private func bar(minRatio: CGFloat, maxRatio: CGFloat, restRatio: CGFloat, duration: Double) -> some View {
-        let ratio: CGFloat = (active && !reduceMotion)
+        let ratio: CGFloat = shouldAnimate
             ? (phase ? maxRatio : minRatio)
             : restRatio
         return RoundedRectangle(cornerRadius: 1.0, style: .continuous)
             .fill(color)
             .frame(width: 2.5, height: max(3.5, height * ratio))
             .animation(
-                active && !reduceMotion
+                isAnimating
                     ? .easeInOut(duration: duration).repeatForever(autoreverses: true)
-                    : .easeOut(duration: 0.18),
+                    : nil,
                 value: phase
             )
     }
@@ -440,7 +505,19 @@ struct CodaFlowingGradient: View {
     let palette: [Color]
     var variant: Int = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.rootTabActive) private var rootTabActive
+    @ObservedObject private var thermalGate = CodaThermalAnimationGate.shared
+    @State private var isAnimating = false
     @State private var drift = false
+
+    private var shouldAnimate: Bool {
+        rootTabActive
+            && scenePhase == .active
+            && !reduceMotion
+            && !thermalGate.isConstrained
+            && !CodaThermalAnimationGate.evaluate()
+    }
 
     private func tone(_ i: Int) -> Color {
         guard !palette.isEmpty else { return CodaTheme.accent }
@@ -449,6 +526,9 @@ struct CodaFlowingGradient: View {
 
     var body: some View {
         let sign: CGFloat = variant.isMultiple(of: 2) ? 1 : -1
+        let driftAnim: Animation? = isAnimating
+            ? .easeInOut(duration: 7.2).repeatForever(autoreverses: true)
+            : nil
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
@@ -467,6 +547,7 @@ struct CodaFlowingGradient: View {
                         x: (drift ? 24 : -24) * sign - w * 0.14 * sign,
                         y: (drift ? -16 : 16) - h * 0.22
                     )
+                    .animation(driftAnim, value: drift)
                 Ellipse()
                     .fill(tone(2).opacity(0.88))
                     .frame(width: w * 0.92, height: h * 0.44)
@@ -476,6 +557,7 @@ struct CodaFlowingGradient: View {
                         x: (drift ? -22 : 22) * sign + w * 0.16 * sign,
                         y: (drift ? 20 : -14) + h * 0.06
                     )
+                    .animation(driftAnim, value: drift)
                 Ellipse()
                     .fill(tone(3).opacity(0.82))
                     .frame(width: w * 0.78, height: h * 0.30)
@@ -484,6 +566,7 @@ struct CodaFlowingGradient: View {
                         x: (drift ? 18 : -18) * sign,
                         y: (drift ? -12 : 18) + h * 0.24
                     )
+                    .animation(driftAnim, value: drift)
                 LinearGradient(
                     stops: [
                         .init(color: tone(2).opacity(0.0), location: 0.45),
@@ -494,14 +577,34 @@ struct CodaFlowingGradient: View {
                 )
             }
             .clipped()
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 7.2).repeatForever(autoreverses: true)) {
-                    drift = true
-                }
-            }
         }
         .allowsHitTesting(false)
+        .task(id: shouldAnimate) {
+            guard shouldAnimate else {
+                stopDrift()
+                return
+            }
+            await Task.yield()
+            guard !Task.isCancelled, shouldAnimate, !CodaThermalAnimationGate.evaluate() else { return }
+            isAnimating = true
+            drift = true
+        }
+        .compatOnChange(of: shouldAnimate) { allow in
+            if !allow { stopDrift() }
+        }
+        .onDisappear {
+            stopDrift()
+        }
+    }
+
+    private func stopDrift() {
+        guard isAnimating || drift else { return }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            isAnimating = false
+            drift = false
+        }
     }
 }
 
@@ -775,7 +878,19 @@ struct CodaFluidNowPlayingBackdrop: View, Equatable {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.rootTabActive) private var rootTabActive
+    @ObservedObject private var thermalGate = CodaThermalAnimationGate.shared
+    @State private var isAnimating = false
     @State private var phase = false
+
+    private var shouldAnimate: Bool {
+        rootTabActive
+            && scenePhase == .active
+            && !reduceMotion
+            && !thermalGate.isConstrained
+            && !CodaThermalAnimationGate.evaluate()
+    }
 
     private var accentOrbs: (Color, Color, Color) {
         let presets: [(UInt32, UInt32, UInt32)] = [
@@ -791,6 +906,9 @@ struct CodaFluidNowPlayingBackdrop: View, Equatable {
 
     var body: some View {
         let orbs = accentOrbs
+        let breathAnim: Animation? = isAnimating
+            ? .easeInOut(duration: 14).repeatForever(autoreverses: true)
+            : nil
         GeometryReader { geo in
             let w = max(geo.size.width, 320)
             let h = max(geo.size.height, 480)
@@ -806,6 +924,7 @@ struct CodaFluidNowPlayingBackdrop: View, Equatable {
                         .scaleEffect(phase ? 1.12 : 1.04)
                         .rotationEffect(.degrees(phase ? 10 : -8))
                         .opacity(dimForLyrics ? 0.56 : 0.72)
+                        .animation(breathAnim, value: phase)
                 }
 
                 // Ambient slowly breathing fluid light blobs
@@ -817,6 +936,7 @@ struct CodaFluidNowPlayingBackdrop: View, Equatable {
                         x: phase ? -w * 0.24 : -w * 0.06,
                         y: phase ? -h * 0.28 : -h * 0.14
                     )
+                    .animation(breathAnim, value: phase)
 
                 Circle()
                     .fill(orbs.1.opacity(0.54))
@@ -826,6 +946,7 @@ struct CodaFluidNowPlayingBackdrop: View, Equatable {
                         x: phase ? w * 0.28 : w * 0.10,
                         y: phase ? h * 0.22 : h * 0.08
                     )
+                    .animation(breathAnim, value: phase)
 
                 Circle()
                     .fill(orbs.2.opacity(0.38))
@@ -835,6 +956,7 @@ struct CodaFluidNowPlayingBackdrop: View, Equatable {
                         x: phase ? w * 0.12 : -w * 0.20,
                         y: phase ? -h * 0.12 : h * 0.24
                     )
+                    .animation(breathAnim, value: phase)
 
                 // Dark readability scrim
                 LinearGradient(
@@ -852,11 +974,31 @@ struct CodaFluidNowPlayingBackdrop: View, Equatable {
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 14).repeatForever(autoreverses: true)) {
-                phase = true
+        .task(id: shouldAnimate) {
+            guard shouldAnimate else {
+                stopPhase()
+                return
             }
+            await Task.yield()
+            guard !Task.isCancelled, shouldAnimate, !CodaThermalAnimationGate.evaluate() else { return }
+            isAnimating = true
+            phase = true
+        }
+        .compatOnChange(of: shouldAnimate) { allow in
+            if !allow { stopPhase() }
+        }
+        .onDisappear {
+            stopPhase()
+        }
+    }
+
+    private func stopPhase() {
+        guard isAnimating || phase else { return }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            isAnimating = false
+            phase = false
         }
     }
 }

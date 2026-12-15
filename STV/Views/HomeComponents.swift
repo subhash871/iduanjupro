@@ -26,7 +26,9 @@ struct HomeChannelBar<T: Hashable>: View {
     var horizontalPadding: CGFloat = 20
     @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
     var body: some View {
+        let lightweightMotion = reduceMotion || thermal.prefersLightweightSurface
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .lastTextBaseline, spacing: 22) {
@@ -43,13 +45,13 @@ struct HomeChannelBar<T: Hashable>: View {
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
-                .animation(DS.motion(DS.select, reduce: reduceMotion), value: selection)
-                .animation(DS.motion(DS.select, reduce: reduceMotion), value: items)
+                .animation(DS.motion(DS.select, reduce: lightweightMotion), value: selection)
+                .animation(DS.motion(DS.select, reduce: lightweightMotion), value: items)
             }
             .accessibilityIdentifier("home.channels")
             .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93),
                                          .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
-            .compatOnChange(of: selection) { it in withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(it, anchor: .center) } }
+            .compatOnChange(of: selection) { it in withAnimation(DS.motion(DS.select, reduce: lightweightMotion)) { proxy.scrollTo(it, anchor: .center) } }
             .compatOnChange(of: items) { _ in proxy.scrollTo(selection, anchor: .center) }
             .onAppear { proxy.scrollTo(selection, anchor: .center) }
         }
@@ -69,6 +71,7 @@ struct HomeTopChannelBar<SourceMenu: View, FolderMenu: View>: View {
     @ViewBuilder let folderMenu: (HomeFolder, [HomeSource]) -> FolderMenu
     @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
 
     private var activeToken: String {
         for entry in entries {
@@ -85,11 +88,13 @@ struct HomeTopChannelBar<SourceMenu: View, FolderMenu: View>: View {
     }
 
     var body: some View {
+        let currentToken = activeToken
+        let lightweightMotion = reduceMotion || thermal.prefersLightweightSurface
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .lastTextBaseline, spacing: 20) {
                     ForEach(entries) { entry in
-                        let on = entry.token == activeToken
+                        let on = entry.token == currentToken
                         switch entry {
                         case .source(let s):
                             sourceTabButton(s, token: entry.token, on: on)
@@ -100,17 +105,17 @@ struct HomeTopChannelBar<SourceMenu: View, FolderMenu: View>: View {
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
-                .animation(DS.motion(DS.select, reduce: reduceMotion), value: activeToken)
+                .animation(DS.motion(DS.select, reduce: lightweightMotion), value: currentToken)
             }
             .accessibilityIdentifier("home.channels")
             .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93),
                                          .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
-            .compatOnChange(of: activeToken) { tok in
+            .compatOnChange(of: currentToken) { tok in
                 guard !tok.isEmpty else { return }
-                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(tok, anchor: .center) }
+                withAnimation(DS.motion(DS.select, reduce: lightweightMotion)) { proxy.scrollTo(tok, anchor: .center) }
             }
             .onAppear {
-                if !activeToken.isEmpty { proxy.scrollTo(activeToken, anchor: .center) }
+                if !currentToken.isEmpty { proxy.scrollTo(currentToken, anchor: .center) }
             }
         }
         .frame(height: 40)
@@ -276,9 +281,19 @@ struct HomeFolderEditorSheet: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
+                        let candidates = filteredCandidates
+                        let lastCandidateIdx = candidates.count - 1
+                        let selectedSet = Set(selectedKeys)
+                        let otherFolderBySource: [String: String] = {
+                            var map: [String: String] = [:]
+                            for f in SourceGate.shared.homeFolders where f.id != initialFolder?.id {
+                                for key in f.sourceKeys { map[key] = f.name }
+                            }
+                            return map
+                        }()
                         LazyVStack(spacing: 0) {
-                            ForEach(Array(filteredCandidates.enumerated()), id: \.element.key) { idx, item in
-                                let checked = selectedKeys.contains(item.key)
+                            ForEach(Array(candidates.enumerated()), id: \.element.key) { idx, item in
+                                let checked = selectedSet.contains(item.key)
                                 Button {
                                     DS.tick()
                                     if let pos = selectedKeys.firstIndex(of: item.key) {
@@ -300,9 +315,8 @@ struct HomeFolderEditorSheet: View {
                                                 .foregroundStyle(STVTheme.secondary)
                                         }
                                         Spacer()
-                                        if let otherFolder = SourceGate.shared.folderContaining(item.key),
-                                           otherFolder.id != initialFolder?.id {
-                                            Text("已在「\(otherFolder.name)」")
+                                        if let otherFolderName = otherFolderBySource[item.key] {
+                                            Text("已在「\(otherFolderName)」")
                                                 .font(.system(size: 11))
                                                 .foregroundStyle(STVTheme.tertiary)
                                         }
@@ -311,7 +325,7 @@ struct HomeFolderEditorSheet: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                if idx < filteredCandidates.count - 1 {
+                                if idx < lastCandidateIdx {
                                     Hairline().padding(.leading, 44)
                                 }
                             }
@@ -374,7 +388,7 @@ struct PosterHero: View {
     @Environment(\.rootTabActive) private var rootTabActive
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
     let board: String
     let picks: [HGSeries]
     @Binding var index: Int
@@ -383,6 +397,7 @@ struct PosterHero: View {
     private var corner: CGFloat { isTablet ? 24 : 22 }
 
     var body: some View {
+        let lightweight = thermal.prefersLightweightSurface
         TabView(selection: $index) {
             ForEach(Array(picks.enumerated()), id: \.element.id) { i, s in
                 Group {
@@ -406,9 +421,15 @@ struct PosterHero: View {
             RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.22), style: StrokeStyle(lineWidth: 1.15, lineCap: .round, dash: [7, 5]))
         )
-        // Shadow of a plain shape behind the card: radius stays inside horizontal pagePadding so the pager never clips it.
-        .background { RoundedRectangle(cornerRadius: corner, style: .continuous).fill(Color.black.shadow(.drop(color: .black.opacity(isTablet ? 0.20 : 0.22), radius: isTablet ? 14 : 15, y: isTablet ? 8 : 14))).padding(1) }
-        // Auto-advance only when visible on screen and foregrounded; off-screen sources stay completely idle.
+        // Ultra-lightweight shape shadow behind the card; zero shadow under Low Power Mode / elevated thermal state.
+        .background {
+            if !lightweight {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(Color.black.shadow(.drop(color: .black.opacity(0.14), radius: 4, y: 2)))
+                    .padding(1)
+            }
+        }
+        // Auto-advance only when visible on screen, foregrounded, and not throttled by Reduce Motion / Low Power / thermal pressure.
         .task(id: "\(picks.count)-\(index)-\(canAutoAdvance)") {
             guard canAutoAdvance else { return }
             try? await Task.sleep(for: .seconds(6))
@@ -418,7 +439,8 @@ struct PosterHero: View {
     }
 
     private var canAutoAdvance: Bool {
-        picks.count > 1 && Self.autoAdvance && scenePhase == .active && rootTabActive && (!header.active || header.pageVisible)
+        picks.count > 1 && Self.autoAdvance && !reduceMotion && !thermal.prefersLightweightSurface
+            && scenePhase == .active && rootTabActive && (!header.active || header.pageVisible)
     }
 
     /// `.hero`: 14 pt padding around a 112 pt 3:4 poster (landscape sites: 16:9 at 176 pt).
@@ -463,15 +485,10 @@ struct PosterHero: View {
 
     /// Ambient Glass Stage cinema hero for Medium / Expanded / Ultra tablets.
     private func tabletPage(_ s: HGSeries, rank: Int) -> some View {
-        let prog = library.progress(for: s)
-        let fav = library.isFavorite(s)
         let expanded = layout.tier == .expanded
         let posterW: CGFloat = landscape ? (expanded ? 320 : 230) : (expanded ? 168 : 132)
         let posterH: CGFloat = landscape ? posterW * 9 / 16 : posterW * 4 / 3
-        let playTitle: String = {
-            if let p = prog { return "继续第 \(p.episodeNumber) 集" }
-            return "立即播放"
-        }()
+        let lightweight = thermal.prefersLightweightSurface
 
         return HStack(alignment: .center, spacing: expanded ? 28 : 20) {
             VStack(alignment: .leading, spacing: 0) {
@@ -506,53 +523,7 @@ struct PosterHero: View {
                         .padding(.top, 4)
                 }
                 Spacer(minLength: 14)
-                HStack(spacing: 10) {
-                    NavigationLink(value: Route.play(s, prog?.episodeIndex ?? 0)) {
-                        HStack(spacing: 7) {
-                            Image(systemName: "play.fill").font(.system(size: 13, weight: .bold))
-                            Text(playTitle).font(.system(size: 14.5, weight: .semibold))
-                        }
-                        .foregroundStyle(Color(red: 0.067, green: 0.075, blue: 0.090))
-                        .padding(.horizontal, 22)
-                        .frame(height: 44)
-                        .background(Color.white.opacity(0.97))
-                        .overlay(alignment: .bottomLeading) {
-                            if let p = prog, p.fraction > 0.01 {
-                                GeometryReader { g in
-                                    ZStack(alignment: .leading) {
-                                        YMTheme.lime.opacity(0.22)
-                                        YMTheme.lime
-                                            .frame(width: g.size.width * CGFloat(min(max(p.fraction, 0.06), 1)))
-                                    }
-                                }
-                                .frame(height: 4)
-                            }
-                        }
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(PressScale(scale: 0.97))
-                    .accessibilityLabel(playTitle)
-
-                    NavigationLink(value: Route.series(s)) {
-                        Text("详情")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .frame(height: 44)
-                            .ymControlSurface(Capsule(style: .continuous), onMedia: true, floating: true)
-                    }
-                    .buttonStyle(PressScale(scale: 0.96))
-
-                    Button { DS.tick(); library.toggleFavorite(s) } label: {
-                        Image(systemName: fav ? "heart.fill" : "heart")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(fav ? STVTheme.favorite : .white)
-                            .frame(width: 44, height: 44)
-                            .ymControlSurface(Circle(), onMedia: true, floating: true)
-                    }
-                    .buttonStyle(PressScale(scale: 0.92))
-                    .accessibilityLabel(fav ? "取消收藏" : "收藏")
-                }
+                PosterHeroTabletActions(series: s)
             }
             .frame(maxWidth: 540, maxHeight: .infinity, alignment: .leading)
 
@@ -561,8 +532,13 @@ struct PosterHero: View {
             NavigationLink(value: Route.series(s)) {
                 CoverView(url: s.cover, corner: 16, maxPixelSize: landscape ? CoverPixels.wide : CoverPixels.poster)
                     .frame(width: posterW, height: posterH)
-                    .overlay(YMWobblyFrame(seed: UInt64(abs(s.id.hashValue) % 97 + 11), inset: -2).stroke(Color.white.opacity(0.45), lineWidth: 1.35))
-                    .shadow(color: .black.opacity(0.42), radius: 18, y: 10)
+                    .overlay(YMWobblyFrame(seed: UInt64(s.id.hashValue.magnitude % 97) + 11, inset: -2).stroke(Color.white.opacity(0.45), lineWidth: 1.35))
+                    .background {
+                        if !lightweight {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(Color.black.shadow(.drop(color: .black.opacity(0.24), radius: 4, y: 2)))
+                        }
+                    }
                     .continuityZoomSource(s.id, in: ns)
                     .accessibilityIdentifier("home.hero.cover")
             }
@@ -606,7 +582,7 @@ struct PosterHero: View {
                                        startPoint: .top, endPoint: .bottom)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .overlay(YMWobblyFrame(seed: UInt64(abs(s.id.hashValue) % 97 + 5), inset: -1.5).stroke(Color.white.opacity(0.42), lineWidth: 1.25))
+                    .overlay(YMWobblyFrame(seed: UInt64(s.id.hashValue.magnitude % 97) + 5, inset: -1.5).stroke(Color.white.opacity(0.42), lineWidth: 1.25))
                     .overlay(alignment: .bottomTrailing) {
                         if let e = DS.episodes(s) {
                             Text(e).font(.system(size: 11)).foregroundStyle(.white.opacity(0.9)).padding(.trailing, 8).padding(.bottom, 7)
@@ -656,13 +632,74 @@ struct PosterHero: View {
                 Capsule().fill(i == index ? YMTheme.lime : Color.white.opacity(0.38)).frame(width: i == index ? 16 : 5, height: 5)
             }
         }
-        .animation(DS.motion(DS.select, reduce: reduceMotion), value: index)
+        .animation(DS.motion(DS.select, reduce: reduceMotion || thermal.prefersLightweightSurface), value: index)
         .padding(.trailing, isTablet ? 28 : 14).padding(.bottom, isTablet ? 18 : 14 + 1 + 13.5)
         .opacity(picks.count > 1 ? 1 : 0)
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("第 \(index + 1) 部，共 \(picks.count) 部")
         .accessibilityIdentifier("home.hero.dots")
+    }
+}
+
+/// Isolated `LibraryStore` observer for the tablet hero action bar so watch-progress / favorite mutations
+/// never re-evaluate the outer `PosterHero` TabView, backdrop, or poster artwork (and never subscribe on phones).
+private struct PosterHeroTabletActions: View {
+    let series: HGSeries
+    @ObservedObject private var library = LibraryStore.shared
+
+    var body: some View {
+        let prog = library.progress(for: series)
+        let fav = library.isFavorite(series)
+        let playTitle = prog.map { "继续第 \($0.episodeNumber) 集" } ?? "立即播放"
+
+        HStack(spacing: 10) {
+            NavigationLink(value: Route.play(series, prog?.episodeIndex ?? 0)) {
+                HStack(spacing: 7) {
+                    Image(systemName: "play.fill").font(.system(size: 13, weight: .bold))
+                    Text(playTitle).font(.system(size: 14.5, weight: .semibold))
+                }
+                .foregroundStyle(Color(red: 0.067, green: 0.075, blue: 0.090))
+                .padding(.horizontal, 22)
+                .frame(height: 44)
+                .background(Color.white.opacity(0.97))
+                .overlay(alignment: .bottomLeading) {
+                    if let p = prog, p.fraction > 0.01 {
+                        GeometryReader { g in
+                            ZStack(alignment: .leading) {
+                                YMTheme.lime.opacity(0.22)
+                                YMTheme.lime
+                                    .frame(width: g.size.width * CGFloat(min(max(p.fraction, 0.06), 1)))
+                            }
+                        }
+                        .frame(height: 4)
+                    }
+                }
+                .clipShape(Capsule())
+            }
+            .buttonStyle(PressScale(scale: 0.97))
+            .accessibilityLabel(playTitle)
+
+            NavigationLink(value: Route.series(series)) {
+                Text("详情")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .frame(height: 44)
+                    .ymControlSurface(Capsule(style: .continuous), onMedia: true, floating: true)
+            }
+            .buttonStyle(PressScale(scale: 0.96))
+
+            Button { DS.tick(); library.toggleFavorite(series) } label: {
+                Image(systemName: fav ? "heart.fill" : "heart")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(fav ? STVTheme.favorite : .white)
+                    .frame(width: 44, height: 44)
+                    .ymControlSurface(Circle(), onMedia: true, floating: true)
+            }
+            .buttonStyle(PressScale(scale: 0.92))
+            .accessibilityLabel(fav ? "取消收藏" : "收藏")
+        }
     }
 }
 

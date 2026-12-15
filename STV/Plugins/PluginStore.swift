@@ -171,7 +171,9 @@ final class PluginStore: ObservableObject {
         }
     }
 
-    private var indexURL: URL { PluginPaths.root.appendingPathComponent("index.json") }
+    private lazy var indexURL = PluginPaths.root.appendingPathComponent("index.json")
+    private let writer = StoreJSONWriter.shared
+    private var visibleCache: (revision: Int, unlocked: Bool, items: [InstalledPlugin])?
     private let d = UserDefaults.standard
     static let subsKey = "stv.plugins.subscriptions"
     static let autoRefreshSubsKey = "stv.plugins.autoRefreshSubs"
@@ -210,18 +212,20 @@ final class PluginStore: ObservableObject {
     }
 
     private func publish() {
+        let snapshot = Dictionary(uniqueKeysWithValues: plugins.map { ($0.id, $0) })
         Self.snapLock.lock()
-        Self.snap = Dictionary(uniqueKeysWithValues: plugins.map { ($0.id, $0) })
+        Self.snap = snapshot
         Self.snapLock.unlock()
         revision += 1
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(plugins) { try? data.write(to: indexURL, options: .atomic) }
+        writer.save(plugins, "stv.plugins.index", file: indexURL)
         publish()
     }
 
     func reloadFromDisk() {
+        writer.invalidate(prefixes: ["stv.plugins."])
         PluginRuntime.unloadAll()
         loadSubscriptionPreferences()
         if let data = try? Data(contentsOf: indexURL),
@@ -248,12 +252,16 @@ final class PluginStore: ObservableObject {
     /// Installed plugins the current gate lets the user see (adult ones only after the 片源管理 lock is open).
     /// Non-adult plugins always sort before adult plugins while preserving install order within each tier.
     var visiblePlugins: [InstalledPlugin] {
-        plugins
-            .filter { !$0.manifest.adult || SourceGate.shared.unlocked }
+        let unlocked = SourceGate.shared.unlocked
+        if let cache = visibleCache, cache.revision == revision, cache.unlocked == unlocked { return cache.items }
+        let items = plugins
+            .filter { !$0.manifest.adult || unlocked }
             .sorted {
                 if $0.manifest.adult != $1.manifest.adult { return !$0.manifest.adult }
                 return $0.installedAt < $1.installedAt
             }
+        visibleCache = (revision, unlocked, items)
+        return items
     }
 
     // MARK: Install / update
@@ -284,7 +292,7 @@ final class PluginStore: ObservableObject {
 
     /// Fast metadata check safe to call during SwiftUI rendering; full integrity verification runs in `rollbackPlugin(_:)`.
     func hasRollbackSnapshot(_ id: String) -> Bool {
-        plugin(id)?.rollbackHash != nil
+        Self.snapshot(id)?.rollbackHash != nil
     }
 
     func canRollback(_ id: String) -> Bool {
@@ -314,6 +322,8 @@ final class PluginStore: ObservableObject {
 
     /// Publish only once both files and the index have been committed.
     private func writePlugin(_ rec: InstalledPlugin, script: Data) throws {
+        // Drain routine edits before the synchronous, throwing install/rollback transaction.
+        writer.flush()
         let dir = PluginPaths.dir(rec.id)
         let manifestURL = dir.appendingPathComponent("manifest.json")
         let entryURL = dir.appendingPathComponent(rec.manifest.entry)
@@ -398,6 +408,7 @@ final class PluginStore: ObservableObject {
         }
         plugins.removeAll { ids.contains($0.id) }
         save()
+        writer.flush() // Restore merges index.json immediately after batch removal.
         ActorRankStore.shared.invalidate()
     }
 
@@ -563,7 +574,10 @@ final class PluginStore: ObservableObject {
 
     private func mutate(_ id: String, _ f: (inout InstalledPlugin) -> Void) {
         guard let i = plugins.firstIndex(where: { $0.id == id }) else { return }
-        f(&plugins[i])
+        var next = plugins[i]
+        f(&next)
+        guard next != plugins[i] else { return }
+        plugins[i] = next
         save()
     }
 
@@ -616,7 +630,7 @@ final class PluginStore: ObservableObject {
             if let event {
                 lastSubscriptionEvents.insert(event, at: 0)
                 if lastSubscriptionEvents.count > 50 { lastSubscriptionEvents.removeLast() }
-                if let data = try? JSONEncoder().encode(lastSubscriptionEvents) { d.set(data, forKey: Self.eventsKey) }
+                writer.save(lastSubscriptionEvents, Self.eventsKey)
             }
             saveSubs()
             if let event, !event.unchanged304 {
@@ -722,6 +736,12 @@ final class PluginStore: ObservableObject {
     }
 
     func probeAllSourcesHealth() async -> [String: Int] {
+        await Self.probeHealth(plugins)
+    }
+
+    private nonisolated static func probeHealth(_ plugins: [InstalledPlugin]) async -> [String: Int] {
+        let info = ProcessInfo.processInfo
+        let limit = (info.isLowPowerModeEnabled || info.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue) ? 3 : 6
         let targets: [(String, String)] = plugins.compactMap { plugin in
             guard plugin.enabled else { return nil }
             let domains = plugin.manifest.httpDomains.compactMap(DomainRule.init)
@@ -731,9 +751,9 @@ final class PluginStore: ObservableObject {
         var results: [String: Int] = [:]
         await withTaskGroup(of: (String, Int).self) { group in
             for (index, target) in targets.enumerated() {
-                if index >= 6, let (id, ms) = await group.next() { results[id] = ms }
+                if index >= limit, let (id, ms) = await group.next() { results[id] = ms }
                 guard !Task.isCancelled else { break }
-                group.addTask {
+                group.addTask(priority: .utility) {
                     let (id, host) = target
                     let ms = await PluginInstaller.probeHost(host)
                     if !Task.isCancelled {
@@ -759,7 +779,7 @@ final class PluginStore: ObservableObject {
     func removeSubscription(_ url: String) { subscriptions.removeAll { $0.url == url }; saveSubs() }
 
     private func saveSubs() {
-        if let data = try? JSONEncoder().encode(subscriptions) { d.set(data, forKey: Self.subsKey) }
+        writer.save(subscriptions, Self.subsKey)
         revision += 1
     }
 

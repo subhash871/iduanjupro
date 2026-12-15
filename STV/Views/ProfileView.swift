@@ -153,10 +153,10 @@ struct ProfileView: View {
             .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.tertiary).lineSpacing(3).padding(.horizontal, 20)
     }
 
-    static var versionText: String {
+    static let versionText: String = {
         let i = Bundle.main.infoDictionary
         return "i短剧 \(i?["CFBundleShortVersionString"] as? String ?? "") (\(i?["CFBundleVersion"] as? String ?? ""))"
-    }
+    }()
 
     private func maintenance(_ t: String, _ icon: String, _ action: @escaping () async -> Void) -> some View {
         DSRow(t, icon: icon) { Task { await action() } }
@@ -210,17 +210,18 @@ private struct PluginAccountsSection: View {
     }
 
     var body: some View {
-        if loginPlugins.count == 1, let plugin = loginPlugins.first {
+        let plugins = loginPlugins
+        if plugins.count == 1, let plugin = plugins.first {
             accountCard(plugin)
                 .padding(.horizontal, 16)
-        } else if loginPlugins.count > 1 {
-            let loggedCount = loginPlugins.filter { accounts.profile(for: $0.id) != nil }.count
+        } else if plugins.count > 1 {
+            let loggedCount = plugins.filter { accounts.profile(for: $0.id) != nil }.count
             Button { showAllSheet = true } label: {
                 HStack(spacing: 12) {
                     IconWell(systemName: "person.2.circle", size: 46)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("片源插件账号").dsFont(16, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text)
-                        Text(loggedCount > 0 ? "已登录 \(loggedCount)/\(loginPlugins.count) 个，点此管理与同步" : "可登录 \(loginPlugins.count) 个片源插件账号，同步观看进度与收藏")
+                        Text(loggedCount > 0 ? "已登录 \(loggedCount)/\(plugins.count) 个，点此管理与同步" : "可登录 \(plugins.count) 个片源插件账号，同步观看进度与收藏")
                             .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -235,7 +236,7 @@ private struct PluginAccountsSection: View {
                 NavigationStack {
                     ScrollView {
                         VStack(spacing: 12) {
-                            ForEach(loginPlugins) { plugin in
+                            ForEach(plugins) { plugin in
                                 accountCard(plugin)
                             }
                         }
@@ -320,7 +321,8 @@ private struct ProfileLibrary: View {
     @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
     @Environment(\.layoutMetrics) private var layout
     var body: some View {
-        let watching = Array(library.continueWatching.prefix(10)), favorites = library.favorites
+        let allWatching = library.continueWatching
+        let watching = Array(allWatching.prefix(10)), favorites = library.favorites
         let preview = Array(favorites.prefix(6))
         let landscape = preview.first?.isLandscapeCover ?? false
         let cols: [GridItem] = compactGrid
@@ -345,8 +347,9 @@ private struct ProfileLibrary: View {
                 .padding(.horizontal, 16)
             }
         }
-        let visibleUnread = realtimeSubs.visibleTotalUnreadCount
-        let visibleTrackedCount = realtimeSubs.visibleTrackedDramas.count
+        let visibleTracked = realtimeSubs.visibleTrackedDramas
+        let visibleTrackedCount = visibleTracked.count
+        let visibleUnread = visibleTracked.reduce(0) { $0 + $1.unreadNewEpisodes }
         DSSection(separatorInset: 58) {
             DSLinkRow(
                 "实时追更与订阅",
@@ -356,7 +359,7 @@ private struct ProfileLibrary: View {
                     ? "+\(visibleUnread) 新集"
                     : (visibleTrackedCount == 0 ? "自动追更" : "\(visibleTrackedCount) 部追更")
             )
-            DSLinkRow("观看历史", route: Route.history, icon: "clock.arrow.circlepath", value: watching.isEmpty ? nil : "\(library.continueWatching.count)")
+            DSLinkRow("观看历史", route: Route.history, icon: "clock.arrow.circlepath", value: allWatching.isEmpty ? nil : "\(allWatching.count)")
             DSLinkRow("剧星榜", route: Route.actorRank, icon: "star.circle")
             DSLinkRow("我的收藏", route: Route.favorites, icon: "heart", value: "\(favorites.count)")
         }
@@ -416,11 +419,18 @@ private struct ProfileAppearanceSection: View {
                         .fill(previewBg)
                         .frame(height: 52)
                         .overlay(alignment: .topTrailing) {
-                            Circle()
-                                .fill(previewAccent.opacity(isGlass ? 0.30 : 0.20))
-                                .frame(width: 34, height: 34)
-                                .blur(radius: 8)
-                                .offset(x: 6, y: -6)
+                            RadialGradient(
+                                colors: [
+                                    previewAccent.opacity(isGlass ? 0.32 : 0.22),
+                                    previewAccent.opacity(0)
+                                ],
+                                center: .center,
+                                startRadius: 2,
+                                endRadius: 26
+                            )
+                            .frame(width: 52, height: 52)
+                            .offset(x: 12, y: -12)
+                            .allowsHitTesting(false)
                         }
                         .overlay {
                             if isGlass {
@@ -501,7 +511,7 @@ private struct ProfileLinks: View {
     @ObservedObject private var gate = SourceGate.shared
     /// Counts of stores that load from disk: read after the first frame instead of while 我的 is being built.
     @State private var counts = Counts()
-    private struct Counts: Equatable { var channels: String?; var manga: String?; var music: String?; var downloads: String?; var plugins: String? }
+    private struct Counts: Equatable { var channels: String?; var manga: String?; var music: String?; var downloads: String?; var plugins: String?; var contentFilter: String? }
 
     var body: some View {
         Group {
@@ -514,20 +524,26 @@ private struct ProfileLinks: View {
             DSSection(separatorInset: 58) {
                 DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right", value: counts.plugins ?? "插件驱动")
                 DSLinkRow("插件", route: Route.plugins, icon: "puzzlepiece.extension", value: counts.plugins)
-                DSLinkRow("内容过滤词表", route: Route.contentFilter, icon: "line.3.horizontal.decrease.circle", value: ContentFilterStore.shared.isDefault ? nil : "已自定义")
+                DSLinkRow("内容过滤词表", route: Route.contentFilter, icon: "line.3.horizontal.decrease.circle", value: counts.contentFilter)
                 DSLinkRow("开源许可", route: Route.licenses, icon: "doc.text")
             }
         }
-        .task(id: refreshTick) {
-            await Task.yield()
-            let plugins = PluginStore.shared.visiblePlugins.count + (SourceGate.shared.enableCMS ? CMSStore.shared.visibleSites.count : 0)
-            let loggedInCount = MusicStore.shared.sourcePrefs.filter { $0.customCookie?.isEmpty == false }.count
-            let musicSrc = MusicStore.shared.enabledOnlineSources.count + MusicStore.shared.nasConfigs.count
-            counts = Counts(channels: "\(TGStore.shared.visibleChannels.count) 个",
-                            manga: MangaStore.shared.favorites.isEmpty ? nil : "收藏 \(MangaStore.shared.favorites.count)",
-                            music: loggedInCount > 0 ? "已登录 \(loggedInCount) · \(musicSrc) 源" : "\(musicSrc) 源",
-                            downloads: TGDownloads.shared.visible.isEmpty ? nil : "\(TGDownloads.shared.visible.count)",
-                            plugins: plugins > 0 ? "\(plugins) 个" : nil)
+        .task(id: "\(refreshTick)-\(gate.revision)") {
+            await loadCounts()
         }
+    }
+
+    @MainActor
+    private func loadCounts() async {
+        await Task.yield()
+        let plugins = PluginStore.shared.visiblePlugins.count + (SourceGate.shared.enableCMS ? CMSStore.shared.visibleSites.count : 0)
+        let loggedInCount = MusicStore.shared.sourcePrefs.filter { $0.customCookie?.isEmpty == false }.count
+        let musicSrc = MusicStore.shared.enabledOnlineSources.count + MusicStore.shared.nasConfigs.count
+        counts = Counts(channels: "\(TGStore.shared.visibleChannels.count) 个",
+                        manga: MangaStore.shared.favorites.isEmpty ? nil : "收藏 \(MangaStore.shared.favorites.count)",
+                        music: loggedInCount > 0 ? "已登录 \(loggedInCount) · \(musicSrc) 源" : "\(musicSrc) 源",
+                        downloads: TGDownloads.shared.visible.isEmpty ? nil : "\(TGDownloads.shared.visible.count)",
+                        plugins: plugins > 0 ? "\(plugins) 个" : nil,
+                        contentFilter: ContentFilterStore.shared.isDefault ? nil : "已自定义")
     }
 }

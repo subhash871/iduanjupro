@@ -10,6 +10,8 @@ struct HostHealthMetric: Codable, Hashable, Sendable {
     var lastFailureAt: Date?
     var circuitOpenUntil: Date?
 
+    fileprivate var lastUpdated: Date { max(lastSuccessAt ?? .distantPast, lastFailureAt ?? .distantPast) }
+
     var score: Double { score(at: Date()) }
 
     fileprivate func score(at now: Date) -> Double {
@@ -27,6 +29,14 @@ actor SourceHealthRegistry {
     static let shared = SourceHealthRegistry()
     private var hosts: [String: HostHealthMetric] = [:]
 
+    private func store(_ metric: HostHealthMetric) {
+        if hosts.count >= 200, hosts[metric.host] == nil,
+           let oldest = hosts.values.min(by: { $0.lastUpdated < $1.lastUpdated }) {
+            hosts.removeValue(forKey: oldest.host)
+        }
+        hosts[metric.host] = metric
+    }
+
     func recordSuccess(host: String, latencyMs: Double) {
         let key = host.lowercased()
         guard !key.isEmpty else { return }
@@ -37,7 +47,7 @@ actor SourceHealthRegistry {
         metric.lastSuccessAt = Date()
         metric.consecutiveFailures = 0
         metric.circuitOpenUntil = nil
-        hosts[key] = metric
+        store(metric)
     }
 
     func recordFailure(host: String) {
@@ -53,7 +63,7 @@ actor SourceHealthRegistry {
             let cooldown = cooldowns[min(2, metric.consecutiveFailures - 3)]
             metric.circuitOpenUntil = now.addingTimeInterval(cooldown)
         }
-        hosts[key] = metric
+        store(metric)
     }
 
     func isCircuitOpen(host: String, now: Date = Date()) -> Bool {
@@ -208,6 +218,9 @@ final class DetailPrewarmEngine {
 
     func prewarm(series: HGSeries, detail: HGSeriesDetail, resumeIndex: Int,
                  episode: HGEpisode? = nil, streamID: String? = nil) {
+        let process = ProcessInfo.processInfo
+        guard !process.isLowPowerModeEnabled,
+              process.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else { return }
         let id = series.id, index = resumeIndex
         guard !detail.isLive, index >= 0,
               let ep = episode ?? (detail.episodes.indices.contains(index) ? detail.episodes[index] : nil)
@@ -254,7 +267,7 @@ final class DetailPrewarmEngine {
             }
             entry.value = result(nil)
             let remaining = max(0, entry.expiresAt.timeIntervalSinceNow)
-            entry.expiry = Task { [weak self, weak entry] in
+            entry.expiry = Task(priority: .utility) { [weak self, weak entry] in
                 try? await Task.sleep(for: .seconds(remaining))
                 guard !Task.isCancelled, let self, let entry, self.entries[id] === entry else { return }
                 self.clear(seriesID: id)

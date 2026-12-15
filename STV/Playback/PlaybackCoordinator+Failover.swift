@@ -445,11 +445,14 @@ extension PlaybackCoordinator {
         mediaPrefetchTask = Task { @MainActor [weak self] in
             guard let self, self.activation == token, self.episodes.indices.contains(i + 1) else { return }
             if !self.series.source.isLongVideo, self.sourceResolver == nil {
-                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-                guard self.activation == token, BufferSettings.effectiveBudget(for: self.series.source) > 0 else { return }
-                async let next: Void = self.prefetchShortDrama(i + 1, token: token)
-                async let following: Void = self.prefetchShortDrama(i + 2, token: token)
-                _ = await (next, following)
+                do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+                let process = ProcessInfo.processInfo
+                guard !Task.isCancelled, self.activation == token, !process.isLowPowerModeEnabled,
+                      process.thermalState != .critical, BufferSettings.effectiveBudget(for: self.series.source) > 0 else { return }
+                await self.prefetchShortDrama(i + 1, token: token, extractFrame: true)
+                guard !Task.isCancelled, self.activation == token, !process.isLowPowerModeEnabled,
+                      process.thermalState == .nominal, BufferSettings.effectiveBudget(for: self.series.source) > 0 else { return }
+                await self.prefetchShortDrama(i + 2, token: token, extractFrame: false)
             } else if !self.series.source.isTVBox {
                 // TVBox waits until the end is near (`tick`): resolving may need a hidden browser
                 _ = try? await self.prepare(i + 1)
@@ -457,7 +460,7 @@ extension PlaybackCoordinator {
         }
     }
 
-    private func prefetchShortDrama(_ target: Int, token: UUID) async {
+    private func prefetchShortDrama(_ target: Int, token: UUID, extractFrame: Bool) async {
         guard !Task.isCancelled, activation == token, episodes.indices.contains(target) else { return }
         let ep = episodes[target]
         if series.source.isDynamic, let at = resolvedAt[target], Date().timeIntervalSince(at) > Self.addressLifetime {
@@ -491,20 +494,29 @@ extension PlaybackCoordinator {
                 return
             }
         }
-        guard !Task.isCancelled, activation == token, firstFrames[target] == nil,
+        guard extractFrame, !Task.isCancelled, activation == token, firstFrames[target] == nil,
               let frame = await Self.extractFirstFrame(from: frameURL),
               !Task.isCancelled, activation == token, chosen[target] == stream else { return }
         firstFrames[target] = frame
     }
 
     private nonisolated static func extractFirstFrame(from url: URL) async -> UIImage? {
-        let asset = AVURLAsset(url: url)
-        let gen = AVAssetImageGenerator(asset: asset)
-        gen.appliesPreferredTrackTransform = true
-        gen.requestedTimeToleranceBefore = .zero
-        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
-        guard let cg = try? await gen.image(at: .zero).image else { return nil }
-        return UIImage(cgImage: cg)
+        let extraction = Task.detached(priority: .utility) { () -> UIImage? in
+            guard !Task.isCancelled else { return nil }
+            let asset = AVURLAsset(url: url)
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.maximumSize = CGSize(width: 480, height: 854)
+            gen.appliesPreferredTrackTransform = true
+            gen.requestedTimeToleranceBefore = .zero
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+            guard let cg = try? await gen.image(at: .zero).image else { return nil }
+            return UIImage(cgImage: cg)
+        }
+        return await withTaskCancellationHandler {
+            await extraction.value
+        } onCancel: {
+            extraction.cancel()
+        }
     }
 
     nonisolated static func streamHost(src: Source, stream: HGStream?) -> String {

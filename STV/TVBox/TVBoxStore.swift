@@ -506,6 +506,14 @@ final class TVBoxStore: ObservableObject {
 
     /// Sites the pickers show: enabled, not hidden by the config, adult ones only behind the gate.
     func visibleSites(_ repo: TVBoxRepo, adult: Bool) -> [TVBoxSiteRef] { repo.sites.filter { repo.enabled($0.uid) && !$0.site.hide && (adult || !$0.site.adult) } }
+    func searchableDramaSources(unlocked: Bool) -> [DramaSource] {
+        guard let repo = activeRepo else { return [] }
+        return visibleSites(repo, adult: unlocked).compactMap { ref in
+            guard ref.site.searchable, repo.block(ref.site.kind) == nil else { return nil }
+            return .tvbox(ref.uid)
+        }
+    }
+
     func visibleLives(_ repo: TVBoxRepo) -> [TVBoxLiveRef] { repo.lives.filter { repo.enabled($0.uid) } }
 
     /// Series of a live list for `Route.play(series, channel)`.

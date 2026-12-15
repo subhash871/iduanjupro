@@ -87,11 +87,25 @@ private final class CoverFlight<T> {
 /// images are decoded to the size they are shown at.
 actor CoverStore {
     static let shared = CoverStore()
-    private nonisolated let memory: NSCache<NSString, UIImage> = {
+    private nonisolated let memory: NSCache<NSString, UIImage>
+    private let evictionObservers: [NSObjectProtocol]
+
+    init() {
         let cache = NSCache<NSString, UIImage>()
-        cache.totalCostLimit = Int(min(160 * 1024 * 1024, ProcessInfo.processInfo.physicalMemory / 32))
-        return cache
-    }()
+        cache.totalCostLimit = Int(min(96 * 1024 * 1024, ProcessInfo.processInfo.physicalMemory / 48))
+        memory = cache
+        evictionObservers = [UIApplication.didReceiveMemoryWarningNotification,
+                             UIApplication.didEnterBackgroundNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                cache.removeAllObjects()
+            }
+        }
+    }
+
+    deinit {
+        for observer in evictionObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
     private var images: [String: CoverFlight<UIImage>] = [:]
     private var bodies: [String: CoverFlight<Data>] = [:]
     private var trimmed = false
@@ -100,6 +114,9 @@ actor CoverStore {
         c.timeoutIntervalForRequest = 20
         // Covers are kept (decrypted) in `diskDir`; a second copy in URLCache only costs disk and memory.
         c.urlCache = nil
+        c.httpMaximumConnectionsPerHost = 6
+        c.waitsForConnectivity = false
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: c)
     }()
 
@@ -114,8 +131,8 @@ actor CoverStore {
     private static let decodeQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "stv.cover.decode"
-        q.qualityOfService = .userInitiated
-        q.maxConcurrentOperationCount = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2))
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = max(2, min(3, ProcessInfo.processInfo.activeProcessorCount - 2))
         return q
     }()
     private static func offMain<T>(_ work: @escaping () throws -> T) async throws -> T {
@@ -585,15 +602,33 @@ struct CoverBackdrop: View {
 /// Skeleton block. Opacity pulse only (no moving gradient, no mask): composited without re-rendering.
 struct ShimmerBlock: View {
     var corner: CGFloat = 12
-    @State private var dim = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
     var body: some View {
-        RoundedRectangle(cornerRadius: corner, style: .continuous)
-            .fill(STVTheme.elevated)
+        let fill = RoundedRectangle(cornerRadius: corner, style: .continuous).fill(STVTheme.elevated)
+        Group {
+            if reduceMotion || lowPower {
+                fill.opacity(0.8)
+            } else {
+                fill.modifier(ShimmerPulse())
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ShimmerPulse: ViewModifier {
+    @State private var dim = false
+
+    func body(content: Content) -> some View {
+        content
             .opacity(dim ? 0.38 : 0.8)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: dim)
+            .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: dim)
             .onAppear { dim = true }
-            .accessibilityHidden(true)
     }
 }
 

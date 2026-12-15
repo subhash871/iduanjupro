@@ -58,6 +58,402 @@ func shortPluginOrigin(_ raw: String, subscriptions: [PluginSubscription]) -> St
     return raw.isEmpty ? "本地" : raw
 }
 
+private struct PluginSubUpdate: Equatable {
+    let version: String
+    let url: String
+    let subURL: String
+}
+
+private struct PluginSubRowStats: Equatable {
+    let visibleTotal: Int
+    let installedCount: Int
+    let updatableCount: Int
+    let displayHost: String
+}
+
+/// Memoizes O(P + S×E) plugin/subscription indexing strictly by `(store.revision, gate.unlocked)`
+/// so scrolling, searching, expanding buckets, and batch selection run in O(1) without redundant
+/// `PluginStore.visiblePlugins` sorts, linear `store.plugin(_:)` scans, or per-row URL parsing.
+@MainActor
+private final class PluginWorkbenchIndexCache {
+    struct Key: Equatable {
+        let storeRevision: Int
+        let pluginCount: Int
+        let subscriptionCount: Int
+        let gateUnlocked: Bool
+    }
+
+    struct Snapshot {
+        let allVisible: [InstalledPlugin]
+        let hiddenAdult: Int
+        let installedIDs: Set<String>
+        let enabledCount: Int
+        let errorCount: Int
+        let loginCount: Int
+        let adultCount: Int
+        let subUpdates: [String: PluginSubUpdate]
+        let subStatsByURL: [String: PluginSubRowStats]
+        let originByPluginID: [String: String]
+        let deadSubCount: Int
+        let updatableSubCount: Int
+    }
+
+    private var cachedKey: Key?
+    private var cachedSnapshot: Snapshot?
+    private var hostCache: [String: String] = [:]
+
+    func cachedHost(for rawURL: String) -> String {
+        if let hit = hostCache[rawURL] { return hit }
+        let host = URL(string: rawURL)?.host ?? rawURL
+        if hostCache.count > 512 { hostCache.removeAll(keepingCapacity: true) }
+        hostCache[rawURL] = host
+        return host
+    }
+
+    func snapshot(store: PluginStore, gateUnlocked: Bool) -> Snapshot {
+        let key = Key(
+            storeRevision: store.revision,
+            pluginCount: store.plugins.count,
+            subscriptionCount: store.subscriptions.count,
+            gateUnlocked: gateUnlocked
+        )
+        if cachedKey == key, let cachedSnapshot {
+            return cachedSnapshot
+        }
+        let built = build(store: store, gateUnlocked: gateUnlocked)
+        cachedKey = key
+        cachedSnapshot = built
+        return built
+    }
+
+    private func build(store: PluginStore, gateUnlocked: Bool) -> Snapshot {
+        let allVisible = store.visiblePlugins
+        let hiddenAdult = max(0, store.plugins.count - allVisible.count)
+
+        var installedByID: [String: InstalledPlugin] = [:]
+        installedByID.reserveCapacity(store.plugins.count)
+        for p in store.plugins {
+            installedByID[p.id] = p
+        }
+
+        var subNameByURL: [String: String] = [:]
+        subNameByURL.reserveCapacity(store.subscriptions.count)
+        for sub in store.subscriptions where subNameByURL[sub.url] == nil {
+            subNameByURL[sub.url] = sub.name
+        }
+
+        var subUpdates: [String: PluginSubUpdate] = [:]
+        var subStatsByURL: [String: PluginSubRowStats] = [:]
+        subStatsByURL.reserveCapacity(store.subscriptions.count)
+        var deadSubCount = 0
+        var updatableSubCount = 0
+
+        for sub in store.subscriptions {
+            if sub.error != nil { deadSubCount += 1 }
+            var visibleTotal = 0
+            var installedCount = 0
+            var visibleUpdatableCount = 0
+
+            for e in sub.plugins {
+                let isVisible = !(e.adult ?? true) || gateUnlocked
+                guard isVisible else { continue }
+                visibleTotal += 1
+                if let inst = installedByID[e.id], (!inst.manifest.adult || gateUnlocked) {
+                    installedCount += 1
+                    if let ver = e.version, PluginManifest.compare(ver, inst.manifest.version) > 0 {
+                        visibleUpdatableCount += 1
+                        if let prev = subUpdates[e.id], PluginManifest.compare(prev.version, ver) >= 0 {
+                            continue
+                        }
+                        subUpdates[e.id] = PluginSubUpdate(
+                            version: ver,
+                            url: resolvedSubManifestURL(e.manifest, base: sub.url),
+                            subURL: sub.url
+                        )
+                    }
+                }
+            }
+            if visibleUpdatableCount > 0 { updatableSubCount += 1 }
+            subStatsByURL[sub.url] = PluginSubRowStats(
+                visibleTotal: visibleTotal,
+                installedCount: installedCount,
+                updatableCount: visibleUpdatableCount,
+                displayHost: cachedHost(for: sub.url)
+            )
+        }
+
+        var enabledCount = 0
+        var errorCount = 0
+        var loginCount = 0
+        var adultCount = 0
+        var originByPluginID: [String: String] = [:]
+        originByPluginID.reserveCapacity(allVisible.count)
+
+        for p in allVisible {
+            if p.enabled { enabledCount += 1 }
+            if p.disabledReason != nil || p.failures > 0 { errorCount += 1 }
+            if p.manifest.allowsLogin { loginCount += 1 }
+            if p.manifest.adult { adultCount += 1 }
+            originByPluginID[p.id] = fastOrigin(p.origin, subNameByURL: subNameByURL)
+        }
+
+        return Snapshot(
+            allVisible: allVisible,
+            hiddenAdult: hiddenAdult,
+            installedIDs: Set(installedByID.keys),
+            enabledCount: enabledCount,
+            errorCount: errorCount,
+            loginCount: loginCount,
+            adultCount: adultCount,
+            subUpdates: subUpdates,
+            subStatsByURL: subStatsByURL,
+            originByPluginID: originByPluginID,
+            deadSubCount: deadSubCount,
+            updatableSubCount: updatableSubCount
+        )
+    }
+
+    private func fastOrigin(_ raw: String, subNameByURL: [String: String]) -> String {
+        if raw.hasPrefix("订阅：") {
+            let u = String(raw.dropFirst(3))
+            if let name = subNameByURL[u], !name.isEmpty { return name }
+            let host = cachedHost(for: u)
+            if !host.isEmpty && host != u { return host }
+            return "订阅源"
+        }
+        if raw.hasPrefix("文件：") { return "本地文件" }
+        if raw.hasPrefix("内置：") { return "内置" }
+        if raw.hasPrefix("local-plugins/") { return "本地导入" }
+        if !raw.isEmpty {
+            let host = cachedHost(for: raw)
+            if !host.isEmpty && host != raw { return host }
+            return raw
+        }
+        return "本地"
+    }
+}
+
+/// Isolated real-time subscription center entry card so background feed updates only refresh this badge
+/// instead of invalidating the entire `PluginsView` list.
+private struct SubscriptionCenterEntryCard: View {
+    @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
+
+    var body: some View {
+        NavigationLink(value: Route.subscriptionCenter) {
+            HStack(spacing: 10) {
+                Image(systemName: "bell.badge")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(STVTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("实时追更与源健康")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(STVTheme.text)
+                        if realtimeSubs.visibleTotalUnreadCount > 0 {
+                            DSStatus(text: "+\(realtimeSubs.visibleTotalUnreadCount) 新集", tone: .accent)
+                        }
+                    }
+                    Text("自动检测收藏追更、订阅增量变更与节点延迟")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(STVTheme.tertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Text("追更中心")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(STVTheme.accent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .background(STVTheme.accentSoft, in: Capsule())
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(STVTheme.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(PressScale(scale: 0.985))
+        .accessibilityIdentifier("plugins.sub.center")
+    }
+}
+
+/// Lightweight virtualized plugin row with zero `PluginStore` scans, zero URL parsing, and zero disk I/O.
+private struct PluginWorkbenchRowView: View {
+    let plugin: InstalledPlugin
+    let origin: String
+    let isLoggedIn: Bool
+    let isError: Bool
+    let hasUpdate: Bool
+    let updateVersion: String?
+    let batchMode: Bool
+    let isSelected: Bool
+    let onToggleSelect: () -> Void
+    let onOpenDetail: () -> Void
+    let onUpdate: (() -> Void)?
+    let onSetEnabled: (Bool) -> Void
+
+    var body: some View {
+        let dotColor: Color = isError ? DSTone.danger : (plugin.enabled ? STVTheme.ok : STVTheme.tertiary)
+
+        HStack(spacing: 10) {
+            if batchMode {
+                Button {
+                    DS.tick()
+                    onToggleSelect()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(isSelected ? STVTheme.accent : STVTheme.tertiary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(plugin.manifest.name).font(.system(size: 15, weight: .semibold)).foregroundStyle(STVTheme.text).lineLimit(1)
+                                Text("v\(plugin.manifest.version)").font(.system(size: 11.5)).foregroundStyle(STVTheme.tertiary)
+                                if plugin.manifest.adult { DSTag(text: "18+") }
+                            }
+                            Text("\(origin) · \(plugin.enabled ? "已启用" : "已停用")")
+                                .font(.system(size: 12)).foregroundStyle(STVTheme.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button(action: onOpenDetail) {
+                    HStack(spacing: 10) {
+                        Circle().fill(dotColor).frame(width: 7, height: 7)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(plugin.manifest.name).font(.system(size: 15, weight: .medium)).foregroundStyle(STVTheme.text).lineLimit(1)
+                                Text("v\(plugin.manifest.version)").font(.system(size: 11.5)).foregroundStyle(STVTheme.tertiary)
+                                if hasUpdate {
+                                    DSStatus(text: "→ \(updateVersion ?? "新版")", tone: .accent)
+                                }
+                                if isLoggedIn { DSStatus(text: "已登录", tone: .ok) }
+                                if plugin.manifest.adult { DSTag(text: "18+") }
+                            }
+                            Text(plugin.disabledReason ?? "\(origin) · \(plugin.manifest.author.name)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(isError ? STVTheme.accentWarm : STVTheme.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale(scale: 0.99))
+                .accessibilityIdentifier("plugins.row.\(plugin.id)")
+
+                if let onUpdate {
+                    Button(action: onUpdate) { MiniButtonLabel(title: "更新") }
+                        .buttonStyle(PressScale())
+                }
+
+                DSSwitchControl(
+                    isOn: Binding(get: { plugin.enabled }, set: onSetEnabled),
+                    label: "启用 \(plugin.manifest.name)"
+                )
+                .accessibilityIdentifier("plugins.toggle.\(plugin.id)")
+            }
+        }
+        .padding(.vertical, 10)
+    }
+}
+
+/// Lightweight virtualized subscription row driven strictly by precomputed `PluginSubRowStats`.
+private struct SubscriptionSummaryRowView: View {
+    let subscription: PluginSubscription
+    let stats: PluginSubRowStats
+    let onTap: () -> Void
+
+    var body: some View {
+        let missing = max(0, stats.visibleTotal - stats.installedCount)
+
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                Circle()
+                    .fill(subscription.error != nil ? DSTone.danger : STVTheme.ok)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(subscription.name.isEmpty ? stats.displayHost : subscription.name)
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(STVTheme.text)
+                            .lineLimit(1)
+                        if stats.updatableCount > 0 { DSStatus(text: "\(stats.updatableCount) 更新", tone: .accent) }
+                        if subscription.error != nil { DSStatus(text: "失败", tone: .warn) }
+                        if let ms = subscription.lastLatencyMs, ms >= 0, subscription.error == nil {
+                            DSStatus(text: "\(ms)ms", tone: ms < 800 ? .ok : (ms < 2000 ? .muted : .warn))
+                        }
+                    }
+                    Text(subscription.error ?? "共 \(stats.visibleTotal) 个插件 · 已装 \(stats.installedCount) · 未装 \(missing)")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(subscription.error != nil ? STVTheme.accentWarm : STVTheme.secondary)
+                        .lineLimit(1)
+                    if let diff = subscription.lastDiffSummary, !diff.isEmpty {
+                        Text(diff)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(STVTheme.accent)
+                            .lineLimit(1)
+                    }
+                    Text(subscription.url)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(STVTheme.tertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(STVTheme.tertiary)
+            }
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScale(scale: 0.99))
+    }
+}
+
+/// Lightweight virtualized MacCMS site row with precomputed host label.
+private struct CMSSiteRowView: View {
+    let site: CMSSite
+    let hostLabel: String
+    let latencyMs: Int?
+    let onSetAdult: (Bool) -> Void
+    let onRemove: () -> Void
+    let onSetEnabled: (Bool) -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            IconWell(systemName: "server.rack", size: 32, corner: 10, tint: site.enabled ? STVTheme.accent : STVTheme.tertiary, ground: site.enabled ? STVTheme.accentSoft : STVTheme.glass)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(site.name).dsFont(15.5, .medium).foregroundStyle(STVTheme.text).lineLimit(1)
+                    if site.adult { DSTag(text: "18+") }
+                    if let lat = latencyMs {
+                        DSStatus(text: lat > 0 ? "\(lat)ms" : "失效", tone: lat > 0 ? .ok : .warn)
+                    }
+                }
+                Text("\(hostLabel) · \(site.categories.count) 个分类").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Menu {
+                Toggle("成人内容（需片源管理解锁）", isOn: Binding(get: { site.adult }, set: onSetAdult))
+                Button("删除", systemImage: "trash", role: .destructive, action: onRemove)
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 16, weight: .semibold)).foregroundStyle(STVTheme.secondary).frame(width: 36, height: 40).contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多")
+            DSSwitchControl(isOn: Binding(get: { site.enabled }, set: onSetEnabled), label: "启用 \(site.name)")
+        }
+        .padding(.vertical, 10)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("plugins.cms.\(site.key)")
+    }
+}
+
 /// 我的 → 插件：方案 B 频道折叠工作台（健康总览 + 6 大内容频道虚拟化折叠抽屉 + 批量治理 + 两层订阅中心 + 采集站）。
 struct PluginsView: View {
     private enum Mode: String, Hashable {
@@ -77,8 +473,8 @@ struct PluginsView: View {
     @ObservedObject private var cms = CMSStore.shared
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var accounts = PluginAccountManager.shared
-    @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
 
+    @State private var indexCache = PluginWorkbenchIndexCache()
     @State private var mode: Mode = .channels
     @State private var query = ""
     @State private var statusFilter: StatusFilter = .all
@@ -112,52 +508,38 @@ struct PluginsView: View {
     @State private var subText = ""
     @State private var showCMS = false
     @State private var bundled: [(name: String, manifest: PluginManifest, data: Data)] = []
+    @State private var didLoadBundled = false
 
-    private var availableModes: [Mode] {
+    private func availableModes(cmsCount: Int) -> [Mode] {
         var list: [Mode] = [.channels, .subs]
-        if gate.enableCMS || !cms.visibleSites.isEmpty { list.append(.cms) }
+        if gate.enableCMS || cmsCount > 0 { list.append(.cms) }
         return list
-    }
-
-    private var hiddenAdult: Int { store.plugins.count - store.visiblePlugins.count }
-
-    /// Subscriptions already fetched may declare newer versions for installed plugins.
-    private var subscriptionUpdates: [String: (version: String, url: String, subURL: String)] {
-        var map: [String: (String, String, String)] = [:]
-        for sub in store.subscriptions {
-            for e in sub.plugins {
-                guard let ver = e.version, let inst = store.plugin(e.id),
-                      PluginManifest.compare(ver, inst.manifest.version) > 0 else { continue }
-                if let prev = map[e.id], PluginManifest.compare(prev.0, ver) >= 0 { continue }
-                map[e.id] = (ver, resolvedSubManifestURL(e.manifest, base: sub.url), sub.url)
-            }
-        }
-        return map
-    }
-
-    private var updatableIDs: Set<String> {
-        Set(updates.map(\.manifest.id)).union(subscriptionUpdates.keys)
     }
 
     private func isErrorPlugin(_ p: InstalledPlugin) -> Bool {
         p.disabledReason != nil || p.failures > 0
     }
 
-    private var filteredPlugins: [InstalledPlugin] {
+    private func filterPlugins(
+        _ snapshot: PluginWorkbenchIndexCache.Snapshot,
+        updatableIDs: Set<String>
+    ) -> [InstalledPlugin] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let updIDs = updatableIDs
-        return store.visiblePlugins.filter { p in
+        if statusFilter == .all && q.isEmpty {
+            return snapshot.allVisible
+        }
+        return snapshot.allVisible.filter { p in
             switch statusFilter {
             case .all: break
             case .on: if !p.enabled { return false }
             case .off: if p.enabled { return false }
-            case .updatable: if !updIDs.contains(p.id) { return false }
+            case .updatable: if !updatableIDs.contains(p.id) { return false }
             case .error: if !isErrorPlugin(p) { return false }
             case .login: if !p.manifest.allowsLogin { return false }
             case .adult: if !p.manifest.adult { return false }
             }
             guard !q.isEmpty else { return true }
-            let origin = shortPluginOrigin(p.origin, subscriptions: store.subscriptions)
+            let origin = snapshot.originByPluginID[p.id] ?? ""
             return p.manifest.name.localizedCaseInsensitiveContains(q)
                 || p.id.localizedCaseInsensitiveContains(q)
                 || p.manifest.author.name.localizedCaseInsensitiveContains(q)
@@ -167,12 +549,15 @@ struct PluginsView: View {
         }
     }
 
-    private var filteredSubscriptions: [PluginSubscription] {
+    private func filterSubscriptions(_ snapshot: PluginWorkbenchIndexCache.Snapshot) -> [PluginSubscription] {
         let q = subQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if subFilter == .all && q.isEmpty {
+            return store.subscriptions
+        }
         return store.subscriptions.filter { s in
             switch subFilter {
             case .all: break
-            case .updates: if subUpdatableCount(s) == 0 { return false }
+            case .updates: if (snapshot.subStatsByURL[s.url]?.updatableCount ?? 0) == 0 { return false }
             case .failed: if s.error == nil { return false }
             }
             guard !q.isEmpty else { return true }
@@ -180,9 +565,12 @@ struct PluginsView: View {
         }
     }
 
-    private var filteredCMSSites: [CMSSite] {
+    private func filterCMSSites(_ allSites: [CMSSite]) -> [CMSSite] {
         let q = cmsQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cms.visibleSites.filter { s in
+        if cmsFilter == .all && q.isEmpty {
+            return allSites
+        }
+        return allSites.filter { s in
             switch cmsFilter {
             case .all: break
             case .on: if !s.enabled { return false }
@@ -193,37 +581,31 @@ struct PluginsView: View {
         }
     }
 
-    private func subVisibleEntries(_ s: PluginSubscription) -> [PluginSubscription.Entry] {
-        s.plugins.filter { !($0.adult ?? true) || gate.unlocked }
-    }
-
-    private func subUpdatableCount(_ s: PluginSubscription) -> Int {
-        subVisibleEntries(s).filter { e in
-            guard let inst = store.plugin(e.id), let ver = e.version else { return false }
-            return PluginManifest.compare(ver, inst.manifest.version) > 0
-        }.count
-    }
-
-    private func subInstalledCount(_ s: PluginSubscription) -> Int {
-        subVisibleEntries(s).filter { store.plugin($0.id) != nil }.count
-    }
-
     var body: some View {
-        let allVisible = store.visiblePlugins
-        let filtered = filteredPlugins
-        let updIDs = updatableIDs
-        let grouped = Dictionary(grouping: filtered, by: { $0.manifest.type })
-        let activeTypes = PluginType.workbenchOrder.filter { !(grouped[$0] ?? []).isEmpty }
+        let snapshot = indexCache.snapshot(store: store, gateUnlocked: gate.unlocked)
+        let allVisible = snapshot.allVisible
+        let allCMSSites = cms.visibleSites
+        let modes = availableModes(cmsCount: allCMSSites.count)
+        let pendingByID: [String: PendingInstall] = updates.isEmpty
+            ? [:]
+            : Dictionary(updates.map { ($0.manifest.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let updIDs: Set<String> = pendingByID.isEmpty
+            ? Set(snapshot.subUpdates.keys)
+            : Set(snapshot.subUpdates.keys).union(pendingByID.keys)
+
+        let filtered = mode == .channels ? filterPlugins(snapshot, updatableIDs: updIDs) : []
+        let grouped = mode == .channels ? Dictionary(grouping: filtered, by: { $0.manifest.type }) : [:]
+        let activeTypes = mode == .channels ? PluginType.workbenchOrder.filter { !(grouped[$0] ?? []).isEmpty } : []
         let autoExpand = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || statusFilter != .all
 
         List {
             // Top workspace header: Health Overview + Mode Switcher + Message Banner
             Group {
-                healthStrip(allVisible: allVisible, updatableCount: updIDs.count)
+                healthStrip(snapshot: snapshot, updatableCount: updIDs.count)
                     .padding(.horizontal, 16)
                     .padding(.top, 4)
-                if availableModes.count > 1 {
-                    SegmentedTabs(items: availableModes, selection: $mode, label: { modeTitle($0) })
+                if modes.count > 1 {
+                    SegmentedTabs(items: modes, selection: $mode, label: { modeTitle($0, subCount: store.subscriptions.count, cmsCount: allCMSSites.count) })
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
                 }
@@ -236,23 +618,24 @@ struct PluginsView: View {
             switch mode {
             case .channels:
                 channelsModeContent(
-                    allVisible: allVisible,
+                    snapshot: snapshot,
                     filtered: filtered,
                     grouped: grouped,
                     activeTypes: activeTypes,
                     autoExpand: autoExpand,
-                    updIDs: updIDs
+                    updIDs: updIDs,
+                    pendingByID: pendingByID
                 )
             case .subs:
-                subscriptionsModeContent()
+                subscriptionsModeContent(snapshot: snapshot)
             case .cms:
-                cmsModeContent()
+                cmsModeContent(allSites: allCMSSites)
             }
 
             // Footer note
             Group {
-                if hiddenAdult > 0 && mode == .channels {
-                    note("另有 \(hiddenAdult) 个成人插件已隐藏：在「片源管理」解锁后显示。").padding(.top, 12)
+                if snapshot.hiddenAdult > 0 && mode == .channels {
+                    note("另有 \(snapshot.hiddenAdult) 个成人插件已隐藏：在「片源管理」解锁后显示。").padding(.top, 12)
                 }
                 note("插件在独立沙箱里运行：无 eval、严控域名白名单与私网隔离，Cookie 与存储互不可见。")
                     .padding(.top, 10)
@@ -328,7 +711,10 @@ struct PluginsView: View {
         .accessibilityIdentifier("plugins.root")
         .task {
             initDefaultExpansionIfNeeded()
-            if bundled.isEmpty { bundled = await Task.detached { PluginInstaller.bundled() }.value }
+            if !didLoadBundled {
+                didLoadBundled = true
+                bundled = await Task.detached(priority: .utility) { PluginInstaller.bundled() }.value
+            }
         }
         .compatOnChange(of: mode) { next in
             if next != .channels && batchMode {
@@ -344,7 +730,7 @@ struct PluginsView: View {
     private func initDefaultExpansionIfNeeded() {
         guard !didInitExpanded else { return }
         didInitExpanded = true
-        let all = store.visiblePlugins
+        let all = indexCache.snapshot(store: store, gateUnlocked: gate.unlocked).allVisible
         if all.count <= 15 {
             expandedTypes = Set(all.map(\.manifest.type))
         } else {
@@ -353,11 +739,11 @@ struct PluginsView: View {
         }
     }
 
-    private func modeTitle(_ m: Mode) -> String {
+    private func modeTitle(_ m: Mode, subCount: Int, cmsCount: Int) -> String {
         switch m {
         case .channels: return "频道工作台"
-        case .subs: return "订阅 (\(store.subscriptions.count))"
-        case .cms: return "采集站 (\(cms.visibleSites.count))"
+        case .subs: return "订阅 (\(subCount))"
+        case .cms: return "采集站 (\(cmsCount))"
         }
     }
 
@@ -454,17 +840,17 @@ struct PluginsView: View {
 
     // MARK: - Health Overview Strip
 
-    private func healthStrip(allVisible: [InstalledPlugin], updatableCount: Int) -> some View {
-        let enabledCount = allVisible.filter(\.enabled).count
-        let errPlugins = allVisible.filter { isErrorPlugin($0) }.count
-        let deadSubs = store.subscriptions.filter { $0.error != nil }.count
+    private func healthStrip(snapshot: PluginWorkbenchIndexCache.Snapshot, updatableCount: Int) -> some View {
+        let enabledCount = snapshot.enabledCount
+        let errPlugins = snapshot.errorCount
+        let deadSubs = snapshot.deadSubCount
         let issueTotal = errPlugins + deadSubs
 
         return HStack(spacing: 10) {
             metricCard(
                 label: "已启用",
                 value: "\(enabledCount)",
-                suffix: "/ \(allVisible.count)",
+                suffix: "/ \(snapshot.allVisible.count)",
                 tint: STVTheme.text,
                 active: mode == .channels && statusFilter == .all
             ) {
@@ -531,13 +917,15 @@ struct PluginsView: View {
     // MARK: - Mode 1: Channel Workbench (6 Collapsible Buckets, Fully Virtualized)
 
     @ViewBuilder private func channelsModeContent(
-        allVisible: [InstalledPlugin],
+        snapshot: PluginWorkbenchIndexCache.Snapshot,
         filtered: [InstalledPlugin],
         grouped: [PluginType: [InstalledPlugin]],
         activeTypes: [PluginType],
         autoExpand: Bool,
-        updIDs: Set<String>
+        updIDs: Set<String>,
+        pendingByID: [String: PendingInstall]
     ) -> some View {
+        let allVisible = snapshot.allVisible
         // Search + Filter Chips + Expand Controls
         Group {
             if !allVisible.isEmpty {
@@ -545,7 +933,7 @@ struct PluginsView: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .padding(.horizontal, 16).padding(.top, 12)
 
-                statusFilterBar(allVisible: allVisible, updatableCount: updIDs.count)
+                statusFilterBar(snapshot: snapshot, updatableCount: updIDs.count)
                     .padding(.top, 10)
 
                 if !updIDs.isEmpty && statusFilter == .all && query.isEmpty && !batchMode {
@@ -631,6 +1019,7 @@ struct PluginsView: View {
             ForEach(activeTypes, id: \.self) { type in
                 let bucketItems = grouped[type] ?? []
                 let isOpen = autoExpand || expandedTypes.contains(type)
+                let lastPluginID = bucketItems.last?.id
 
                 // Bucket Header Row (standalone List item)
                 bucketHeaderRow(type: type, items: bucketItems, isOpen: isOpen, updIDs: updIDs)
@@ -645,24 +1034,43 @@ struct PluginsView: View {
 
                 // Expanded Plugin Rows (EACH plugin is its own virtualized List cell!)
                 if isOpen {
-                    ForEach(Array(bucketItems.enumerated()), id: \.element.id) { idx, p in
-                        pluginWorkbenchRow(p, hasUpdate: updIDs.contains(p.id))
-                            .overlay(alignment: .top) { Hairline().padding(.leading, batchMode ? 44 : 28) }
-                            .padding(.horizontal, 14)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: idx == bucketItems.count - 1 ? 2 : 0, trailing: 16))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(
-                                CardSlice(first: false, last: idx == bucketItems.count - 1)
-                                    .padding(.horizontal, 16)
-                            )
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if !batchMode {
-                                    Button(role: .destructive) {
-                                        store.uninstall(p.id)
-                                        message = "已卸载 \(p.manifest.name)"
-                                    } label: { Label("卸载", systemImage: "trash") }
-                                }
+                    ForEach(bucketItems) { p in
+                        let isLast = p.id == lastPluginID
+                        let pu = pendingByID[p.id]
+                        let su = snapshot.subUpdates[p.id]
+
+                        PluginWorkbenchRowView(
+                            plugin: p,
+                            origin: snapshot.originByPluginID[p.id] ?? "本地",
+                            isLoggedIn: p.manifest.allowsLogin && accounts.profile(for: p.id) != nil,
+                            isError: isErrorPlugin(p),
+                            hasUpdate: updIDs.contains(p.id),
+                            updateVersion: pu?.manifest.version ?? su?.version,
+                            batchMode: batchMode,
+                            isSelected: selectedIDs.contains(p.id),
+                            onToggleSelect: {
+                                if selectedIDs.contains(p.id) { selectedIDs.remove(p.id) } else { selectedIDs.insert(p.id) }
+                            },
+                            onOpenDetail: { activePluginID = p.id },
+                            onUpdate: pluginUpdateAction(pendingUpdate: pu, subUpdate: su),
+                            onSetEnabled: { store.setEnabled(p.id, $0) }
+                        )
+                        .overlay(alignment: .top) { Hairline().padding(.leading, batchMode ? 44 : 28) }
+                        .padding(.horizontal, 14)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: isLast ? 2 : 0, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(
+                            CardSlice(first: false, last: isLast)
+                                .padding(.horizontal, 16)
+                        )
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if !batchMode {
+                                Button(role: .destructive) {
+                                    store.uninstall(p.id)
+                                    message = "已卸载 \(p.manifest.name)"
+                                } label: { Label("卸载", systemImage: "trash") }
                             }
+                        }
                     }
                 }
             }
@@ -671,7 +1079,9 @@ struct PluginsView: View {
         // Bundled fallback (only if app bundle ships any)
         let rec = recommended
         if !rec.isEmpty && query.isEmpty && statusFilter == .all {
-            let missingRec = rec.filter { store.plugin($0.manifest.id) == nil }
+            let missingRec = rec.filter { !snapshot.installedIDs.contains($0.manifest.id) }
+            let firstRecID = rec.first?.manifest.id
+            let lastRecID = rec.last?.manifest.id
             Group {
                 HStack {
                     Text("内置推荐").font(.system(size: 13, weight: .semibold)).foregroundStyle(STVTheme.secondary)
@@ -684,10 +1094,12 @@ struct PluginsView: View {
                 .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 4)
             }
             .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
-            ForEach(Array(rec.enumerated()), id: \.element.manifest.id) { i, b in
+            ForEach(rec, id: \.manifest.id) { b in
+                let isFirst = b.manifest.id == firstRecID
+                let isLast = b.manifest.id == lastRecID
                 HStack(spacing: 12) {
                     DSRowLabel(title: b.manifest.name, subtitle: b.manifest.description)
-                    if store.plugin(b.manifest.id) != nil {
+                    if snapshot.installedIDs.contains(b.manifest.id) {
                         Text("已安装").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary)
                     } else {
                         Button { prepare { try PluginInstaller.prepare(bundle: b.data, origin: "内置：" + b.name) } } label: { MiniButtonLabel(title: "安装") }
@@ -695,23 +1107,24 @@ struct PluginsView: View {
                     }
                 }
                 .padding(.vertical, 10).padding(.horizontal, 14)
-                .overlay(alignment: .top) { if i > 0 { Hairline() } }
+                .overlay(alignment: .top) { if !isFirst { Hairline() } }
                 .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                 .listRowSeparator(.hidden)
-                .listRowBackground(CardSlice(first: i == 0, last: i == rec.count - 1).padding(.horizontal, 16))
+                .listRowBackground(CardSlice(first: isFirst, last: isLast).padding(.horizontal, 16))
             }
         }
     }
 
-    private func statusFilterBar(allVisible: [InstalledPlugin], updatableCount: Int) -> some View {
-        let onCount = allVisible.filter(\.enabled).count
-        let offCount = allVisible.count - onCount
-        let errCount = allVisible.filter { isErrorPlugin($0) }.count
-        let loginCount = allVisible.filter { $0.manifest.allowsLogin }.count
-        let adultCount = allVisible.filter { $0.manifest.adult }.count
+    private func statusFilterBar(snapshot: PluginWorkbenchIndexCache.Snapshot, updatableCount: Int) -> some View {
+        let total = snapshot.allVisible.count
+        let onCount = snapshot.enabledCount
+        let offCount = max(0, total - onCount)
+        let errCount = snapshot.errorCount
+        let loginCount = snapshot.loginCount
+        let adultCount = snapshot.adultCount
 
         let chips: [(StatusFilter, String)] = [
-            (.all, "全部 \(allVisible.count)"),
+            (.all, "全部 \(total)"),
             (.on, "已启用 \(onCount)"),
             (.off, "已停用 \(offCount)"),
         ] + (updatableCount > 0 ? [(.updatable, "可更新 \(updatableCount)")] : [])
@@ -736,9 +1149,14 @@ struct PluginsView: View {
     }
 
     private func bucketHeaderRow(type: PluginType, items: [InstalledPlugin], isOpen: Bool, updIDs: Set<String>) -> some View {
-        let onCount = items.filter(\.enabled).count
-        let updCount = items.filter { updIDs.contains($0.id) }.count
-        let errCount = items.filter { isErrorPlugin($0) }.count
+        var onCount = 0
+        var updCount = 0
+        var errCount = 0
+        for item in items {
+            if item.enabled { onCount += 1 }
+            if updIDs.contains(item.id) { updCount += 1 }
+            if isErrorPlugin(item) { errCount += 1 }
+        }
         let preview = items.prefix(3).map(\.manifest.name).joined(separator: "、") + (items.count > 3 ? " 等 \(items.count) 个" : "")
 
         return HStack(spacing: 12) {
@@ -798,82 +1216,6 @@ struct PluginsView: View {
         .padding(.vertical, 12)
     }
 
-    private func pluginWorkbenchRow(_ p: InstalledPlugin, hasUpdate: Bool) -> some View {
-        let origin = shortPluginOrigin(p.origin, subscriptions: store.subscriptions)
-        let loggedIn = p.manifest.allowsLogin && accounts.profile(for: p.id) != nil
-        let isErr = isErrorPlugin(p)
-        let dotColor: Color = isErr ? DSTone.danger : (p.enabled ? STVTheme.ok : STVTheme.tertiary)
-        let subUpdate = subscriptionUpdates[p.id]
-        let pendingUpdate = updates.first { $0.manifest.id == p.id }
-
-        return HStack(spacing: 10) {
-            if batchMode {
-                let checked = selectedIDs.contains(p.id)
-                Button {
-                    DS.tick()
-                    if checked { selectedIDs.remove(p.id) } else { selectedIDs.insert(p.id) }
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(checked ? STVTheme.accent : STVTheme.tertiary)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(p.manifest.name).font(.system(size: 15, weight: .semibold)).foregroundStyle(STVTheme.text).lineLimit(1)
-                                Text("v\(p.manifest.version)").font(.system(size: 11.5)).foregroundStyle(STVTheme.tertiary)
-                                if p.manifest.adult { DSTag(text: "18+") }
-                            }
-                            Text("\(origin) · \(p.enabled ? "已启用" : "已停用")")
-                                .font(.system(size: 12)).foregroundStyle(STVTheme.secondary).lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button { activePluginID = p.id } label: {
-                    HStack(spacing: 10) {
-                        Circle().fill(dotColor).frame(width: 7, height: 7)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(p.manifest.name).font(.system(size: 15, weight: .medium)).foregroundStyle(STVTheme.text).lineLimit(1)
-                                Text("v\(p.manifest.version)").font(.system(size: 11.5)).foregroundStyle(STVTheme.tertiary)
-                                if hasUpdate {
-                                    DSStatus(text: "→ \(pendingUpdate?.manifest.version ?? subUpdate?.version ?? "新版")", tone: .accent)
-                                }
-                                if loggedIn { DSStatus(text: "已登录", tone: .ok) }
-                                if p.manifest.adult { DSTag(text: "18+") }
-                            }
-                            Text(p.disabledReason ?? "\(origin) · \(p.manifest.author.name)")
-                                .font(.system(size: 12))
-                                .foregroundStyle(isErr ? STVTheme.accentWarm : STVTheme.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressScale(scale: 0.99))
-                .accessibilityIdentifier("plugins.row.\(p.id)")
-
-                if let pu = pendingUpdate {
-                    Button { pending = pu } label: { MiniButtonLabel(title: "更新") }
-                        .buttonStyle(PressScale())
-                } else if let su = subUpdate {
-                    Button {
-                        prepare { try await PluginInstaller.prepare(manifestURL: su.url, origin: "订阅：" + su.subURL) }
-                    } label: { MiniButtonLabel(title: "更新") }
-                        .buttonStyle(PressScale())
-                }
-
-                DSSwitchControl(isOn: Binding(get: { p.enabled }, set: { store.setEnabled(p.id, $0) }), label: "启用 \(p.manifest.name)")
-                    .accessibilityIdentifier("plugins.toggle.\(p.id)")
-            }
-        }
-        .padding(.vertical, 10)
-    }
-
     @ViewBuilder private func batchActionBar(_ filtered: [InstalledPlugin]) -> some View {
         ZStack {
             if batchMode {
@@ -924,52 +1266,18 @@ struct PluginsView: View {
 
     // MARK: - Mode 2: Two-Level Subscription Center
 
-    @ViewBuilder private func subscriptionsModeContent() -> some View {
+    @ViewBuilder private func subscriptionsModeContent(snapshot: PluginWorkbenchIndexCache.Snapshot) -> some View {
         let allSubs = store.subscriptions
-        let list = filteredSubscriptions
-        let deadCount = allSubs.filter { $0.error != nil }.count
-        let updSubCount = allSubs.filter { subUpdatableCount($0) > 0 }.count
+        let list = filterSubscriptions(snapshot)
+        let deadCount = snapshot.deadSubCount
+        let updSubCount = snapshot.updatableSubCount
+        let firstSubURL = list.first?.url
+        let lastSubURL = list.last?.url
 
         Group {
-            NavigationLink(value: Route.subscriptionCenter) {
-                HStack(spacing: 10) {
-                    Image(systemName: "bell.badge")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(STVTheme.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("实时追更与源健康")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(STVTheme.text)
-                            if realtimeSubs.visibleTotalUnreadCount > 0 {
-                                DSStatus(text: "+\(realtimeSubs.visibleTotalUnreadCount) 新集", tone: .accent)
-                            }
-                        }
-                        Text("自动检测收藏追更、订阅增量变更与节点延迟")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(STVTheme.tertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 6)
-                    Text("追更中心")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(STVTheme.accent)
-                        .padding(.horizontal, 10)
-                        .frame(height: 26)
-                        .background(STVTheme.accentSoft, in: Capsule())
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(STVTheme.tertiary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            }
-            .buttonStyle(PressScale(scale: 0.985))
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .accessibilityIdentifier("plugins.sub.center")
+            SubscriptionCenterEntryCard()
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
 
             if !allSubs.isEmpty {
                 let intervalLabel = store.autoRefreshIntervalMinutes >= 60
@@ -1104,81 +1412,63 @@ struct PluginsView: View {
             .padding(.top, 28)
             .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
         } else {
-            ForEach(Array(list.enumerated()), id: \.element.url) { idx, s in
-                subscriptionSummaryRow(s)
-                    .overlay(alignment: .top) { if idx > 0 { Hairline().padding(.leading, 36) } }
-                    .padding(.horizontal, 14)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(CardSlice(first: idx == 0, last: idx == list.count - 1).padding(.horizontal, 16))
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            store.removeSubscription(s.url)
-                            message = "已移除订阅源"
-                        } label: { Label("删除", systemImage: "trash") }
-                    }
+            ForEach(list) { s in
+                let isFirst = s.url == firstSubURL
+                let isLast = s.url == lastSubURL
+                let stats = snapshot.subStatsByURL[s.url] ?? PluginSubRowStats(
+                    visibleTotal: 0,
+                    installedCount: 0,
+                    updatableCount: 0,
+                    displayHost: indexCache.cachedHost(for: s.url)
+                )
+                SubscriptionSummaryRowView(subscription: s, stats: stats) {
+                    activeSubURL = s.url
+                }
+                .overlay(alignment: .top) { if !isFirst { Hairline().padding(.leading, 36) } }
+                .padding(.horizontal, 14)
+                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                .listRowSeparator(.hidden)
+                .listRowBackground(CardSlice(first: isFirst, last: isLast).padding(.horizontal, 16))
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        store.removeSubscription(s.url)
+                        message = "已移除订阅源"
+                    } label: { Label("删除", systemImage: "trash") }
+                }
             }
         }
     }
 
-    private func subscriptionSummaryRow(_ s: PluginSubscription) -> some View {
-        let total = subVisibleEntries(s).count
-        let inst = subInstalledCount(s)
-        let missing = max(0, total - inst)
-        let upd = subUpdatableCount(s)
-        let host = URL(string: s.url)?.host ?? s.url
-
-        return Button {
-            activeSubURL = s.url
-        } label: {
-            HStack(spacing: 12) {
-                Circle()
-                    .fill(s.error != nil ? DSTone.danger : STVTheme.ok)
-                    .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(s.name.isEmpty ? host : s.name)
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .foregroundStyle(STVTheme.text)
-                            .lineLimit(1)
-                        if upd > 0 { DSStatus(text: "\(upd) 更新", tone: .accent) }
-                        if s.error != nil { DSStatus(text: "失败", tone: .warn) }
-                        if let ms = s.lastLatencyMs, ms >= 0, s.error == nil {
-                            DSStatus(text: "\(ms)ms", tone: ms < 800 ? .ok : (ms < 2000 ? .muted : .warn))
-                        }
-                    }
-                    Text(s.error ?? "共 \(total) 个插件 · 已装 \(inst) · 未装 \(missing)")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(s.error != nil ? STVTheme.accentWarm : STVTheme.secondary)
-                        .lineLimit(1)
-                    if let diff = s.lastDiffSummary, !diff.isEmpty {
-                        Text(diff)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(STVTheme.accent)
-                            .lineLimit(1)
-                    }
-                    Text(s.url)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(STVTheme.tertiary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(STVTheme.tertiary)
-            }
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
+    private func pluginUpdateAction(pendingUpdate: PendingInstall?, subUpdate: PluginSubUpdate?) -> (() -> Void)? {
+        if let pu = pendingUpdate {
+            return { pending = pu }
         }
-        .buttonStyle(PressScale(scale: 0.99))
+        if let su = subUpdate {
+            return {
+                prepare { try await PluginInstaller.prepare(manifestURL: su.url, origin: "订阅：" + su.subURL) }
+            }
+        }
+        return nil
+    }
+
+    private func cmsSiteCounts(_ allSites: [CMSSite]) -> (enabled: Int, dead: Int) {
+        var enabled = 0
+        var dead = 0
+        for s in allSites where s.enabled {
+            enabled += 1
+            if (cmsLatencyMs[s.key] ?? 1) < 0 { dead += 1 }
+        }
+        return (enabled, dead)
     }
 
     // MARK: - Mode 3: MacCMS Sites
 
-    @ViewBuilder private func cmsModeContent() -> some View {
-        let allSites = cms.visibleSites
-        let list = filteredCMSSites
-        let deadCount = allSites.filter { (cmsLatencyMs[$0.key] ?? 1) < 0 && $0.enabled }.count
+    @ViewBuilder private func cmsModeContent(allSites: [CMSSite]) -> some View {
+        let list = filterCMSSites(allSites)
+        let counts = cmsSiteCounts(allSites)
+        let enabledCMSCount = counts.enabled
+        let deadCount = counts.dead
+        let disabledCMSCount = max(0, allSites.count - enabledCMSCount)
         let grouped = Dictionary(grouping: list) { s -> String in
             if s.adult { return "18+ 采集站" }
             if s.origin.hasPrefix("订阅：") { return "订阅导入" }
@@ -1197,8 +1487,8 @@ struct PluginsView: View {
                     HStack(spacing: 8) {
                         ForEach([
                             (CMSFilter.all, "全部 \(allSites.count)"),
-                            (CMSFilter.on, "已启用 \(allSites.filter(\.enabled).count)"),
-                            (CMSFilter.off, "已停用 \(allSites.filter { !$0.enabled }.count)"),
+                            (CMSFilter.on, "已启用 \(enabledCMSCount)"),
+                            (CMSFilter.off, "已停用 \(disabledCMSCount)"),
                         ], id: \.0) { f, title in
                             Button {
                                 DS.tick()
@@ -1262,7 +1552,8 @@ struct PluginsView: View {
             ForEach(groupOrder, id: \.self) { grp in
                 let items = grouped[grp] ?? []
                 let isOpen = autoExpand || expandedCMSGroups.contains(grp)
-                let onCount = items.filter(\.enabled).count
+                let onCount = items.reduce(into: 0) { if $1.enabled { $0 += 1 } }
+                let lastSiteKey = items.last?.key
 
                 HStack(spacing: 10) {
                     Button {
@@ -1308,13 +1599,21 @@ struct PluginsView: View {
                 .listRowBackground(CardSlice(first: true, last: !isOpen).padding(.top, 10).padding(.horizontal, 16))
 
                 if isOpen {
-                    ForEach(Array(items.enumerated()), id: \.element.key) { i, s in
-                        cmsRow(s)
-                            .overlay(alignment: .top) { Hairline().padding(.leading, 56) }
-                            .padding(.horizontal, 14)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: i == items.count - 1 ? 2 : 0, trailing: 16))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(CardSlice(first: false, last: i == items.count - 1).padding(.horizontal, 16))
+                    ForEach(items, id: \.key) { s in
+                        let isLast = s.key == lastSiteKey
+                        CMSSiteRowView(
+                            site: s,
+                            hostLabel: indexCache.cachedHost(for: s.api),
+                            latencyMs: cmsLatencyMs[s.key],
+                            onSetAdult: { cms.setAdult(s.key, $0) },
+                            onRemove: { cms.remove(s.key) },
+                            onSetEnabled: { cms.setEnabled(s.key, $0) }
+                        )
+                        .overlay(alignment: .top) { Hairline().padding(.leading, 56) }
+                        .padding(.horizontal, 14)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: isLast ? 2 : 0, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(CardSlice(first: false, last: isLast).padding(.horizontal, 16))
                     }
                 }
             }
@@ -1473,36 +1772,9 @@ struct PluginsView: View {
         await store.refreshSubscriptions()
         updates = await store.checkUpdates()
         busy = nil
-        let totalUpd = updatableIDs.count
+        let snap = indexCache.snapshot(store: store, gateUnlocked: gate.unlocked)
+        let totalUpd = Set(updates.map(\.manifest.id)).union(snap.subUpdates.keys).count
         message = totalUpd == 0 ? "所有插件都是最新版本" : "发现 \(totalUpd) 个插件可更新"
-    }
-
-    private func cmsRow(_ s: CMSSite) -> some View {
-        HStack(spacing: 10) {
-            IconWell(systemName: "server.rack", size: 32, corner: 10, tint: s.enabled ? STVTheme.accent : STVTheme.tertiary, ground: s.enabled ? STVTheme.accentSoft : STVTheme.glass)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(s.name).dsFont(15.5, .medium).foregroundStyle(STVTheme.text).lineLimit(1)
-                    if s.adult { DSTag(text: "18+") }
-                    if let lat = cmsLatencyMs[s.key] {
-                        DSStatus(text: lat > 0 ? "\(lat)ms" : "失效", tone: lat > 0 ? .ok : .warn)
-                    }
-                }
-                Text("\(URL(string: s.api)?.host ?? s.api) · \(s.categories.count) 个分类").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            Menu {
-                Toggle("成人内容（需片源管理解锁）", isOn: Binding(get: { s.adult }, set: { cms.setAdult(s.key, $0) }))
-                Button("删除", systemImage: "trash", role: .destructive) { cms.remove(s.key) }
-            } label: {
-                Image(systemName: "ellipsis").font(.system(size: 16, weight: .semibold)).foregroundStyle(STVTheme.secondary).frame(width: 36, height: 40).contentShape(Rectangle())
-            }
-            .accessibilityLabel("更多")
-            DSSwitchControl(isOn: Binding(get: { s.enabled }, set: { cms.setEnabled(s.key, $0) }), label: "启用 \(s.name)")
-        }
-        .padding(.vertical, 10)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("plugins.cms.\(s.key)")
     }
 
     private func note(_ t: String) -> some View {

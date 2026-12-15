@@ -73,6 +73,65 @@ final class SearchAndSubscriptionTests: XCTestCase {
         XCTAssertGreaterThan(group.relevanceScore, single.relevanceScore)
     }
 
+    @MainActor func testFullSourceSearchRanksEveryDistinctProvider() async throws {
+        let sources = (0..<32).map { DramaSource.cms("offline-\($0)") }
+        let session = StreamingSearchSession(registry: SourceHealthRegistry()) { source, query, _, _ in
+            let item = HGSeries(source: source, seriesId: "same", title: query, cover: "")
+            return HGPage(items: [item, item], hasMore: false)
+        }
+        defer { session.clear() }
+        session.start(query: "全源搜索", sources: sources + [sources[0]], scopeKey: UUID().uuidString,
+                      forceRefresh: true)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while session.isSearching && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(session.isSearching)
+        XCTAssertEqual(session.completedCount, sources.count)
+        XCTAssertEqual(session.sourceStatuses.map(\.source), sources)
+        XCTAssertEqual(session.groups.count, 1)
+        let group = try XCTUnwrap(session.groups.first)
+        XCTAssertEqual(group.sourceCount, sources.count)
+        XCTAssertEqual(group.items.count, sources.count)
+        XCTAssertTrue(group.matchHighlights.contains("多源共振"))
+        XCTAssertEqual(Set(session.flatItems.map(\.source)), Set(sources))
+    }
+
+    @MainActor func testStopSearchingKeepsPublishedResultsAndCancelsPendingSources() async throws {
+        let fast = DramaSource.cms("offline-fast")
+        let slow = DramaSource.cms("offline-slow")
+        let session = StreamingSearchSession(registry: SourceHealthRegistry()) { source, query, _, _ in
+            if source == slow { try await Task.sleep(for: .seconds(30)) }
+            let item = HGSeries(source: source, seriesId: "one", title: query, cover: "")
+            return HGPage(items: [item], hasMore: true)
+        }
+        defer { session.clear() }
+        session.start(query: "停止搜索", sources: [fast, slow], scopeKey: UUID().uuidString,
+                      perSourceTimeout: 20, forceRefresh: true)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while session.groups.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(session.isSearching)
+        let groups = session.groups
+        let flat = session.flatItems
+        let local = session.localHits
+        let completed = session.sourceStatuses.first
+        XCTAssertEqual(flat.map(\.source), [fast])
+        session.loadMore() // Queue a page while the slow source is still pending.
+        session.stopSearching()
+        await Task.yield()
+        XCTAssertFalse(session.isSearching)
+        XCTAssertFalse(session.isLoadingMore)
+        XCTAssertEqual(session.groups, groups)
+        XCTAssertEqual(session.flatItems, flat)
+        XCTAssertEqual(session.localHits, local)
+        XCTAssertEqual(session.sourceStatuses.first, completed)
+        XCTAssertEqual(session.sourceStatuses.count, 2)
+        XCTAssertFalse(session.sourceStatuses.contains { $0.state == .pending })
+        XCTAssertEqual(session.completedCount, 1)
+    }
+
     func testSimilarSeasonTitlesStaySeparate() {
         let base = "我穿越千年只为再次遇见最初的你"
         let first = series("one", base + "第一季")

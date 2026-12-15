@@ -18,11 +18,12 @@ extension PlaybackCoordinator {
         pausedByBackground = false
         let wasInterrupted = interrupted
         if !value {
-            interrupted = false
+            if interrupted { interrupted = false }
             if wasInterrupted { recoverInterruptedTransport = true; audioSessionActive = false }
         } else { recoverInterruptedTransport = false }
-        wantsPlayback = !value
-        transportPaused = value
+        let requested = !value
+        if wantsPlayback != requested { wantsPlayback = requested }
+        if transportPaused != value { transportPaused = value }
         if value {
             pipRestoreGraceUntil = .distantPast
             continuePiP = false
@@ -76,7 +77,7 @@ extension PlaybackCoordinator {
     }
 
     func setMuted(_ on: Bool) {
-        muted = on
+        if muted != on { muted = on }
         engine.muted = on
     }
 
@@ -92,7 +93,7 @@ extension PlaybackCoordinator {
         guard pendingSRNotice == activation, engine.kind == .mpv, srConfig.preset.requiresMPV,
               engine.superResolutionStats.isActiveOnCurrentFrame else { return }
         pendingSRNotice = nil
-        notice = "已切至 MPV 开启实时超分"
+        if notice != "已切至 MPV 开启实时超分" { notice = "已切至 MPV 开启实时超分" }
     }
 
     private func persistSRConfig(debounced: Bool) {
@@ -126,7 +127,8 @@ extension PlaybackCoordinator {
             return
         }
         engine.applySuperResolution(next)
-        srStats = engine.superResolutionStats
+        let stats = engine.superResolutionStats
+        if srStats != stats { srStats = stats }
     }
 
     func setSplitComparePosition(_ pos: Double) {
@@ -152,32 +154,38 @@ extension PlaybackCoordinator {
         if a != audioOptions { audioOptions = a }
         let all = st + externalSubtitles.tracks
         if all != subtitleOptions { subtitleOptions = all }
-        if engine.selectedAudio != audioSelected { audioSelected = engine.selectedAudio }
+        let audio = engine.selectedAudio
+        if audio != audioSelected { audioSelected = audio }
         let sel = externalSubtitles.selected ?? engine.selectedSubtitle
         if sel != subtitleSelected { subtitleSelected = sel }
     }
 
     /// Track ids are `MediaTrack.id`; nil subtitle = off.
-    func selectAudio(_ id: Int) { engine.selectAudio(id); audioSelected = id }
+    func selectAudio(_ id: Int) {
+        engine.selectAudio(id)
+        if audioSelected != id { audioSelected = id }
+    }
     func selectSubtitle(_ id: Int?) {
         if let id, externalSubtitles.owns(id) {
             engine.selectSubtitle(nil)
-            externalSubtitles.select(id) { [weak self] message in self?.notice = message }
+            externalSubtitles.select(id) { [weak self] message in
+                if let self, self.notice != message { self.notice = message }
+            }
         } else {
             externalSubtitles.select(nil)
             engine.selectSubtitle(id)
-            telemetry.subtitle = nil
+            if telemetry.subtitle != nil { telemetry.subtitle = nil }
         }
-        subtitleSelected = id
+        if subtitleSelected != id { subtitleSelected = id }
     }
 
     func seek(fraction: Double) {
         guard duration > 0, !isLive else { return }
-        startTimer()
         let now = CACurrentMediaTime()
         let target = max(0, min(duration, duration * fraction))
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
+        startTimer()
         clockAnchor = (target, now, engine.currentTime)
         enqueueSeek(to: target)
         updatePrefetch(at: target, force: true)
@@ -247,7 +255,8 @@ extension PlaybackCoordinator {
     }
 
     func setPrebuffer(bytes: Int, until: Double, lowStorage: Bool) {
-        clock.update { $0.prebufferedUntil = until }
+        guard until.isFinite else { return }
+        clock.update { $0.prebufferedUntil = (until * 10).rounded() / 10 }
         // The HUD shows whole megabytes: do not publish every few kilobytes.
         let next = PlaybackTelemetry.Prebuffer(bytes: (bytes >> 20) << 20, until: until.rounded(), lowStorage: lowStorage)
         if next != telemetry.prebuffer { telemetry.prebuffer = next }
@@ -272,8 +281,8 @@ extension PlaybackCoordinator {
             }
         }
         clock.update { s in
-            s.time = shown
-            s.loadedUntil = buffered
+            if seekHold != nil || abs(s.time - shown) >= 0.01 { s.time = shown }
+            if buffered.isFinite { s.loadedUntil = (buffered * 10).rounded() / 10 }
             if d.isFinite, d > 0, !isLive, abs(d - s.duration) > 0.01 { s.duration = d }
         }
         let stopped = engine.isPaused && !waiting
@@ -299,11 +308,12 @@ extension PlaybackCoordinator {
                 recordFirstFrame(i)
             }
         }
+        let sampleInterval = timer?.timeInterval ?? 0.25
         // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface
         // lost its compositor or video track, rebuild the surface in-place first, then failover at the same timestamp.
         if hasFirstFrame, !stopped, !waiting, !pipActive, !backgrounded, !restoringPiP, openedContainer != .audio, t > 0.5,
            !engine.isVideoSurfaceHealthy {
-            blackScreenSeconds += 0.25
+            blackScreenSeconds += sampleInterval
             if !surfaceRecoveryAttempted, blackScreenSeconds >= 1.5 {
                 surfaceRecoveryAttempted = true
                 engine.recoverVideoSurface()
@@ -332,7 +342,7 @@ extension PlaybackCoordinator {
             surfaceRecoveryAttempted = false
         }
         // a minute without trouble earns a fresh failure budget
-        if hasFirstFrame, !stopped, !waiting { steady += 0.25 }
+        if hasFirstFrame, !stopped, !waiting { steady += sampleInterval }
         if steady >= 60, let i = readyIndex, attempts[i] != nil { attempts[i] = nil }
         if hasFirstFrame, !nextPrepared, autoNext, series.source.tvboxUID != nil, d.isFinite, d > 0, d - t <= 60, let i = readyIndex, episodes.indices.contains(i + 1) {
             nextPrepared = true
@@ -340,13 +350,15 @@ extension PlaybackCoordinator {
         }
         let sub = engine.subtitleText ?? externalSubtitles.text(at: shown)
         if sub != telemetry.subtitle { telemetry.subtitle = sub }
-        if Date().timeIntervalSince(lastTech) > 2, let i = readyIndex {
+        let techInterval: TimeInterval = backgrounded || paused ? 8 : (sampleInterval >= 0.5 ? 4 : 2)
+        if Date().timeIntervalSince(lastTech) > techInterval, let i = readyIndex {
             lastTech = Date()
             let stream = chosen[i]
             let eng = engine
+            let token = activation
             Task { [weak self] in
                 let t = await eng.tech(stream: stream)
-                guard let self, self.engine === eng else { return }
+                guard let self, self.engine === eng, self.activation == token, self.readyIndex == i else { return }
                 if t != self.telemetry.tech { self.telemetry.tech = t }
                 let stats = eng.superResolutionStats
                 if stats != self.srStats { self.srStats = stats }

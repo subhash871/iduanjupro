@@ -194,8 +194,11 @@ struct HGSeriesDetail: Hashable {
         return y == nowYear ? "预计 \(m) 月 \(d) 日上线" : "预计 \(y) 年 \(m) 月 \(d) 日上线"
     }
 
+    private static let releaseDatePattern = try! NSRegularExpression(pattern: #"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b"#)
+
     static func parseReleaseDateFromLabel(_ label: String) -> Int {
-        guard let r = label.range(of: #"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b"#, options: .regularExpression) else { return 0 }
+        guard let match = releaseDatePattern.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)),
+              let r = Range(match.range, in: label) else { return 0 }
         let parts = label[r].split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return 0 }
         var comps = DateComponents()
@@ -283,4 +286,233 @@ struct HGResolvedVideo: Hashable {
     var note: String? = nil
     /// TVBox 弹幕 (XML / JSON) address, when the source provides one.
     var danmaku: String? = nil
+}
+
+/// Thread-safe waiter multiplexer for a shared in-flight async operation.
+/// Unblocks cancelled callers immediately and cancels the underlying task once all callers leave.
+private final class SharedFlight<Value: Sendable>: @unchecked Sendable {
+    let id = UUID()
+    private let lock = NSLock()
+    private var task: Task<Value, Error>?
+    private var activeWaiters = 0
+    private var waiters: [UUID: CheckedContinuation<Value, Error>] = [:]
+    private var cancelledWaiters: Set<UUID> = []
+    private var finished: Result<Value, Error>?
+
+    func attach(_ task: Task<Value, Error>) {
+        lock.withLock { self.task = task }
+    }
+
+    func addWaiter() -> UUID {
+        let waiterID = UUID()
+        lock.withLock { activeWaiters += 1 }
+        return waiterID
+    }
+
+    func register(_ waiterID: UUID, continuation: CheckedContinuation<Value, Error>) {
+        let immediate: Result<Value, Error>? = lock.withLock {
+            if let finished { return finished }
+            if cancelledWaiters.remove(waiterID) != nil { return .failure(CancellationError()) }
+            waiters[waiterID] = continuation
+            return nil
+        }
+        if let immediate { continuation.resume(with: immediate) }
+    }
+
+    /// Returns `true` when this cancellation dropped the last active waiter and cancelled the shared task.
+    @discardableResult
+    func cancelWaiter(_ waiterID: UUID) -> Bool {
+        let (cont, shouldCancelTask): (CheckedContinuation<Value, Error>?, Task<Value, Error>?) = lock.withLock {
+            guard finished == nil else { return (nil, nil) }
+            activeWaiters = max(0, activeWaiters - 1)
+            let removed = waiters.removeValue(forKey: waiterID)
+            if removed == nil { cancelledWaiters.insert(waiterID) }
+            if activeWaiters == 0 {
+                finished = .failure(CancellationError())
+                let t = task
+                task = nil
+                return (removed, t)
+            }
+            return (removed, nil)
+        }
+        cont?.resume(throwing: CancellationError())
+        if let shouldCancelTask {
+            shouldCancelTask.cancel()
+            return true
+        }
+        return false
+    }
+
+    func finish(_ result: Result<Value, Error>) {
+        let pendingWaiters: [CheckedContinuation<Value, Error>] = lock.withLock {
+            guard finished == nil else { return [] }
+            finished = result
+            task = nil
+            let all = Array(waiters.values)
+            waiters.removeAll()
+            cancelledWaiters.removeAll()
+            return all
+        }
+        for cont in pendingWaiters { cont.resume(with: result) }
+    }
+
+    func cancelAll() {
+        let (pendingWaiters, underlying): ([CheckedContinuation<Value, Error>], Task<Value, Error>?) = lock.withLock {
+            guard finished == nil else { return ([], nil) }
+            finished = .failure(CancellationError())
+            let t = task
+            task = nil
+            let all = Array(waiters.values)
+            waiters.removeAll()
+            cancelledWaiters.removeAll()
+            return (all, t)
+        }
+        underlying?.cancel()
+        for cont in pendingWaiters { cont.resume(throwing: CancellationError()) }
+    }
+}
+
+/// Share only overlapping calls. No completed result (including signed URLs or failures) is retained.
+/// Cancelling a waiter unblocks it promptly and cancels the shared operation when the last waiter leaves.
+actor ProviderFlights<Key: Hashable & Sendable, Value: Sendable> {
+    private var pending: [Key: SharedFlight<Value>] = [:]
+
+    func run(_ key: Key, _ operation: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        try Task.checkCancellation()
+        let flight: SharedFlight<Value>
+        if let existing = pending[key] {
+            flight = existing
+        } else {
+            let created = SharedFlight<Value>()
+            let createdID = created.id
+            let task = Task { try await operation() }
+            created.attach(task)
+            pending[key] = created
+            flight = created
+            Task { [weak self] in
+                let result: Result<Value, Error>
+                do { result = .success(try await task.value) }
+                catch { result = .failure(error) }
+                await self?.complete(key: key, flightID: createdID, result: result)
+            }
+        }
+        let flightID = flight.id
+        let waiterID = flight.addWaiter()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                flight.register(waiterID, continuation: cont)
+            }
+        } onCancel: {
+            if flight.cancelWaiter(waiterID) {
+                Task { await self.evict(key: key, flightID: flightID) }
+            }
+        }
+    }
+
+    private func complete(key: Key, flightID: UUID, result: Result<Value, Error>) {
+        guard let flight = pending[key], flight.id == flightID else { return }
+        pending[key] = nil
+        flight.finish(result)
+    }
+
+    private func evict(key: Key, flightID: UUID) {
+        if pending[key]?.id == flightID { pending[key] = nil }
+    }
+}
+
+@MainActor
+final class CatalogDetailCache {
+    private var entries: [String: HGSeriesDetail] = [:]
+    private var order: [String] = []
+    private var pending: [String: SharedFlight<HGSeriesDetail>] = [:]
+
+    subscript(id: String) -> HGSeriesDetail? {
+        get {
+            guard let value = entries[id] else { return nil }
+            touch(id)
+            return value
+        }
+        set {
+            guard let newValue else { removeValue(forKey: id); return }
+            entries[id] = newValue
+            touch(id)
+            if order.count > 120 { entries[order.removeFirst()] = nil }
+        }
+    }
+
+    private func touch(_ id: String) {
+        if order.last == id { return }
+        if let i = order.firstIndex(of: id) { order.remove(at: i) }
+        order.append(id)
+    }
+
+    func load(_ id: String, _ fetch: @escaping @MainActor () async throws -> HGSeriesDetail) async throws -> HGSeriesDetail {
+        try Task.checkCancellation()
+        if let cached = self[id] { return cached }
+        let flight: SharedFlight<HGSeriesDetail>
+        if let existing = pending[id] {
+            flight = existing
+        } else {
+            let created = SharedFlight<HGSeriesDetail>()
+            let createdID = created.id
+            let task = Task { try await fetch() }
+            created.attach(task)
+            pending[id] = created
+            flight = created
+            Task { @MainActor [weak self] in
+                let result: Result<HGSeriesDetail, Error>
+                do { result = .success(try await task.value) }
+                catch { result = .failure(error) }
+                self?.complete(id: id, flightID: createdID, result: result)
+            }
+        }
+        let flightID = flight.id
+        let waiterID = flight.addWaiter()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                flight.register(waiterID, continuation: cont)
+            }
+        } onCancel: {
+            if flight.cancelWaiter(waiterID) {
+                Task { @MainActor [weak self] in
+                    self?.evict(id: id, flightID: flightID)
+                }
+            }
+        }
+    }
+
+    private func complete(id: String, flightID: UUID, result: Result<HGSeriesDetail, Error>) {
+        guard let flight = pending[id], flight.id == flightID else { return }
+        pending[id] = nil
+        if case .success(let detail) = result { self[id] = detail }
+        flight.finish(result)
+    }
+
+    private func evict(id: String, flightID: UUID) {
+        if pending[id]?.id == flightID { pending[id] = nil }
+    }
+
+    func removeValue(forKey id: String) {
+        pending.removeValue(forKey: id)?.cancelAll()
+        entries[id] = nil
+        order.removeAll { $0 == id }
+    }
+
+    func invalidate(pluginID: String) {
+        let prefix = "p.\(pluginID):"
+        func matches(_ id: String) -> Bool {
+            id.hasPrefix(prefix) || (pluginID == "com.iduanju.hongguo" && id.hasPrefix("hongguo:"))
+        }
+        entries = entries.filter { !matches($0.key) }
+        for (k, flight) in pending where matches(k) { flight.cancelAll() }
+        pending = pending.filter { !matches($0.key) }
+        order.removeAll(where: matches)
+    }
+
+    func clear() {
+        entries.removeAll()
+        order.removeAll()
+        for flight in pending.values { flight.cancelAll() }
+        pending.removeAll()
+    }
 }

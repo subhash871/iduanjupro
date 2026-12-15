@@ -136,8 +136,47 @@ struct YMCrayonWave: Shape {
     }
 }
 
-/// Continuously flowing double-pass hand-drawn crayon wave (pauses automatically under Reduce Motion).
+/// Process-wide thermal & Low Power Mode gate so decorative `.repeatForever` loops immediately pause
+/// whenever the device enters Low Power Mode or warms past `.nominal` (`.fair`/`.serious`/`.critical`).
+@MainActor
+private final class YMThermalAnimationGate: ObservableObject {
+    static let shared = YMThermalAnimationGate()
+
+    @Published private(set) var isConstrained: Bool
+
+    private init() {
+        isConstrained = Self.evaluate()
+        let nc = NotificationCenter.default
+        for name in [ProcessInfo.thermalStateDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refresh()
+                }
+            }
+        }
+    }
+
+    nonisolated static func evaluate() -> Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled || info.thermalState != .nominal
+    }
+
+    private func refresh() {
+        let next = Self.evaluate()
+        if next != isConstrained {
+            isConstrained = next
+        }
+    }
+}
+
+/// Continuously flowing double-pass hand-drawn crayon wave (pauses automatically under Reduce Motion,
+/// background/inactive scene, Low Power Mode, warm thermal states, or when `active == false`).
 struct YMAnimatedWave: View {
+    private struct WaveTaskKey: Equatable {
+        let animate: Bool
+        let speed: Double
+    }
+
     var waves: Int = 4
     var color: Color
     var lineWidth: CGFloat = 2.0
@@ -146,11 +185,21 @@ struct YMAnimatedWave: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.rootTabActive) private var rootTabActive
+    @ObservedObject private var thermalGate = YMThermalAnimationGate.shared
+    @State private var isAnimating = false
     @State private var phase: CGFloat = 0
 
-    private var shouldAnimate: Bool { active && rootTabActive && scenePhase == .active && !reduceMotion }
+    private var shouldAnimate: Bool {
+        active
+            && rootTabActive
+            && scenePhase == .active
+            && !reduceMotion
+            && !thermalGate.isConstrained
+            && !YMThermalAnimationGate.evaluate()
+    }
 
     var body: some View {
+        let period = max(0.8, (Double.pi * 2.0) / max(speed, 0.25))
         ZStack {
             YMCrayonWave(waves: waves, phase: phase)
                 .stroke(color.opacity(0.32), style: StrokeStyle(lineWidth: lineWidth * 0.85, lineCap: .round, lineJoin: .round))
@@ -158,27 +207,36 @@ struct YMAnimatedWave: View {
             YMCrayonWave(waves: waves, phase: phase)
                 .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
         }
-        .onAppear { restartWave() }
-        .onDisappear { stopWave() }
-        .compatOnChange(of: speed) { _ in restartWave() }
-        .compatOnChange(of: shouldAnimate) { _ in restartWave() }
+        .animation(
+            isAnimating ? .linear(duration: period).repeatForever(autoreverses: false) : nil,
+            value: phase
+        )
+        .task(id: WaveTaskKey(animate: shouldAnimate, speed: speed)) {
+            guard shouldAnimate else {
+                stopWave()
+                return
+            }
+            stopWave()
+            await Task.yield()
+            guard !Task.isCancelled, shouldAnimate, !YMThermalAnimationGate.evaluate() else { return }
+            isAnimating = true
+            phase = .pi * 2
+        }
+        .compatOnChange(of: shouldAnimate) { allow in
+            if !allow { stopWave() }
+        }
+        .onDisappear {
+            stopWave()
+        }
     }
 
     private func stopWave() {
+        guard isAnimating || phase != 0 else { return }
         var tx = Transaction()
         tx.disablesAnimations = true
-        withTransaction(tx) { phase = 0 }
-    }
-
-    private func restartWave() {
-        stopWave()
-        guard shouldAnimate else { return }
-        let period = max(0.8, (Double.pi * 2.0) / max(speed, 0.25))
-        DispatchQueue.main.async {
-            guard shouldAnimate else { return }
-            withAnimation(.linear(duration: period).repeatForever(autoreverses: false)) {
-                phase = .pi * 2
-            }
+        withTransaction(tx) {
+            isAnimating = false
+            phase = 0
         }
     }
 }
@@ -850,7 +908,21 @@ struct YMVinylTurntable: View {
     let coverURL: String
     let isPlaying: Bool
     let seed: UInt64
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.rootTabActive) private var rootTabActive
+    @ObservedObject private var thermalGate = YMThermalAnimationGate.shared
+    @State private var isSpinning = false
     @State private var spinAngle: Double = 0
+
+    private var shouldSpin: Bool {
+        isPlaying
+            && rootTabActive
+            && scenePhase == .active
+            && !reduceMotion
+            && !thermalGate.isConstrained
+            && !YMThermalAnimationGate.evaluate()
+    }
 
     var body: some View {
         ZStack {
@@ -890,6 +962,10 @@ struct YMVinylTurntable: View {
                             .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
                     }
                     .rotationEffect(.degrees(spinAngle))
+                    .animation(
+                        isSpinning ? .linear(duration: 18).repeatForever(autoreverses: false) : nil,
+                        value: spinAngle
+                    )
 
                 // Hand-drawn pivoting tonearm
                 VStack(spacing: 0) {
@@ -900,25 +976,35 @@ struct YMVinylTurntable: View {
                 }
                 .rotationEffect(.degrees(isPlaying ? 18 : -4), anchor: .top)
                 .offset(x: 112, y: -38)
-                .animation(.spring(response: 0.55, dampingFraction: 0.72), value: isPlaying)
+                .animation(reduceMotion ? nil : .spring(response: 0.55, dampingFraction: 0.72), value: isPlaying)
             }
         }
         .frame(width: 340, height: 340)
-        .onAppear { syncSpin(playing: isPlaying) }
-        .onChange(of: isPlaying) { playing in syncSpin(playing: playing) }
+        .task(id: shouldSpin) {
+            guard shouldSpin else {
+                stopSpin()
+                return
+            }
+            await Task.yield()
+            guard !Task.isCancelled, shouldSpin, !YMThermalAnimationGate.evaluate() else { return }
+            isSpinning = true
+            spinAngle = 360
+        }
+        .compatOnChange(of: shouldSpin) { allow in
+            if !allow { stopSpin() }
+        }
+        .onDisappear {
+            stopSpin()
+        }
     }
 
-    private func syncSpin(playing: Bool) {
-        if playing {
-            withAnimation(.linear(duration: 18).repeatForever(autoreverses: false)) {
-                spinAngle = 360
-            }
-        } else {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                spinAngle = 0
-            }
+    private func stopSpin() {
+        guard isSpinning || spinAngle != 0 else { return }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            isSpinning = false
+            spinAngle = 0
         }
     }
 }

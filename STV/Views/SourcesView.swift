@@ -4,35 +4,9 @@ import SwiftUI
 /// hidden behind Face ID (`SourceGate`).
 struct SourcesView: View {
     @ObservedObject private var gate = SourceGate.shared
-    @ObservedObject private var pluginStore = PluginStore.shared
-    @ObservedObject private var cmsStore = CMSStore.shared
-    @ObservedObject private var danmaku = DanmakuSettings.shared
-    @ObservedObject private var srSettings = VideoSRSettings.shared
-    @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
     @State private var message: String?
     @State private var showHomeOrder = false
     @State private var showAdultManage = false
-    @State private var bufferMB = BufferSettings.megabytes
-    @State private var shortDramaBufferMB = BufferSettings.shortDramaMegabytes
-    @State private var cacheBytes: Int64 = 0
-    @State private var adStrip = HLSAdFilter.enabled
-    @State private var engineKind = PlayerEngineSettings.preferred
-    @State private var defaultRate: Double = {
-        let saved = UserDefaults.standard.double(forKey: "stv.player.rate")
-        let options: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
-        guard saved > 0 else { return 1.0 }
-        return options.min(by: { abs($0 - saved) < abs($1 - saved) }) ?? 1.0
-    }()
-    @State private var autoNext: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNext") as? Bool ?? true
-    @State private var autoNextDrama: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNextDrama") as? Bool ?? true
-    @State private var backgroundPlay: Bool = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
-
-    private static let rateOptions: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
-
-    private var homeOrderSummary: String {
-        let labels = HomeSource.all.prefix(4).map(\.label)
-        return labels.joined(separator: " · ") + (HomeSource.all.count > 4 ? "…" : "")
-    }
 
     var body: some View {
         ScrollView {
@@ -42,10 +16,7 @@ struct SourcesView: View {
                         .padding(.top, 60)
                 } else {
                     DSSection("首页展示与排序", separatorInset: 58) {
-                        DSRow("首页来源排序", icon: "arrow.up.arrow.down", subtitle: homeOrderSummary, value: gate.homeOrder.isEmpty ? "默认" : "自定义", chevron: true) {
-                            showHomeOrder = true
-                        }
-                        .accessibilityIdentifier("sources.homeOrder")
+                        SourcesHomeOrderRow(showHomeOrder: $showHomeOrder)
                         DSToggleRow("显示「频道」标签", isOn: Binding(get: { gate.showChannelsTab }, set: { gate.setShowChannelsTab($0) }), icon: "paperplane")
                         DSToggleRow("显示「漫画」标签", isOn: Binding(get: { gate.showMangaTab }, set: { gate.setShowMangaTab($0) }), icon: "book")
                         DSToggleRow("底部导航显示「小说」", isOn: Binding(get: { gate.showNovelTab }, set: { gate.setShowNovelTab($0) }), icon: "text.book.closed", subtitle: "在底部导航栏（平板侧栏）显示独立小说入口，与音乐平级")
@@ -57,30 +28,7 @@ struct SourcesView: View {
                         DSLinkRow("插件管理", route: Route.plugins, icon: "puzzlepiece.extension", subtitle: gate.enableCMS ? "导入 .idjplugin 插件、订阅、苹果 CMS 采集站与账号登录" : "导入 .idjplugin 插件、订阅与账号登录")
                             .accessibilityIdentifier("sources.plugins")
                     }
-                    let adultPlugins = pluginStore.plugins.filter { $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type) }
-                    let adultCMS = gate.enableCMS ? cmsStore.sites.filter { $0.adult && $0.origin != "TVBox" && !$0.origin.hasPrefix("TVBox") } : []
-                    let adultTotal = adultPlugins.count + adultCMS.count
-                    let adultEnabledCount = adultPlugins.filter(\.enabled).count + adultCMS.filter(\.enabled).count
-                    if adultTotal > 0 {
-                        DSSection("18+ 片源（默认隐藏）", separatorInset: 58) {
-                            DSRow(
-                                "管理 18+ 片源",
-                                icon: "lock.shield",
-                                subtitle: "支持搜索过滤与一键全开 / 全停，避免长列表占屏",
-                                value: "已启用 \(adultEnabledCount)/\(adultTotal)",
-                                chevron: true
-                            ) {
-                                showAdultManage = true
-                            }
-                            if adultEnabledCount > 0 {
-                                DSRow("一键停用全部 18+ 片源", icon: "pause.circle", subtitle: "保留已装插件，仅暂停首页与搜剧展示") {
-                                    pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), false)
-                                    for c in adultCMS where c.enabled { cmsStore.setEnabled(c.key, false) }
-                                    message = "已停用全部 \(adultEnabledCount) 个 18+ 片源"
-                                }
-                            }
-                        }
-                    }
+                    SourcesAdultSection(showAdultManage: $showAdultManage, message: $message)
                     DSSection("频道与漫画（默认隐藏）",
                               footer: "开启后，已安装的成人插件、频道或漫画源才会出现在「发现」和「搜索」里；关闭后收藏、观看记录仍保留在本机，只是不再显示。",
                               separatorInset: 58) {
@@ -90,8 +38,8 @@ struct SourcesView: View {
                         DSToggleRow("成人漫画源", isOn: Binding(get: { gate.adultManga }, set: { gate.setAdultManga($0) }), icon: "book.closed",
                                     subtitle: "控制你自行安装的成人漫画插件；插件结果一律过滤未成年人相关标签")
                     }
-                    playback
-                    danmakuPreferences
+                    SourcesPlaybackSection(message: $message)
+                    SourcesDanmakuSection()
                     privacy
                 }
             }
@@ -103,212 +51,6 @@ struct SourcesView: View {
         .sheet(isPresented: $showHomeOrder) { HomeSourceOrderSheet() }
         .sheet(isPresented: $showAdultManage) { AdultSourcesManageSheet() }
         .task { if gate.lockEnabled { await gate.unlock() } }
-        .task { cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value }
-    }
-
-    private var playback: some View {
-        DSSection("播放设置", separatorInset: 58) {
-            Group {
-                VStack(alignment: .leading, spacing: 12) {
-                    DSRowLabel(title: "默认播放倍速", icon: "speedometer", subtitle: "打开任意剧集时默认生效，支持播放器内随时微调")
-                    SegmentedTabs(
-                        items: Self.rateOptions,
-                        selection: $defaultRate,
-                        label: { String(format: $0.truncatingRemainder(dividingBy: 1) == 0 ? "%.1f×" : "%.2f×", $0) },
-                        idPrefix: "settings.rate"
-                    )
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("settings.rate")
-                    .compatOnChange(of: defaultRate) { v in
-                        UserDefaults.standard.set(v, forKey: "stv.player.rate")
-                    }
-                }
-                .dsRow(vertical: 14)
-                DSToggleRow("自动连播下一集", isOn: Binding(get: { autoNext }, set: {
-                    autoNext = $0
-                    UserDefaults.standard.set($0, forKey: "stv.player.autoNext")
-                }), icon: "play.square.stack", subtitle: "当前集播完自动切至下一集")
-                DSToggleRow("播完连刷推荐", isOn: Binding(get: { autoNextDrama }, set: {
-                    autoNextDrama = $0
-                    UserDefaults.standard.set($0, forKey: "stv.player.autoNextDrama")
-                }), icon: "sparkles.tv", subtitle: "追完最后一集后自动衔接下一部推荐短剧")
-                DSToggleRow("后台播放（熄屏听剧）", isOn: Binding(get: { backgroundPlay }, set: {
-                    backgroundPlay = $0
-                    UserDefaults.standard.set($0, forKey: "stv.player.backgroundPlay")
-                }), icon: "headphones", subtitle: "切到后台或锁屏时保持音频继续播放，不中断连播")
-                VStack(alignment: .leading, spacing: 12) {
-                    DSRowLabel(title: "短剧极速预加载缓存", icon: "bolt.circle", subtitle: "提前并发预热短剧后续分集首片，切集秒开")
-                    SegmentedTabs(
-                        items: BufferSettings.shortDramaOptions,
-                        selection: $shortDramaBufferMB,
-                        label: { BufferSettings.label($0) },
-                        idPrefix: "settings.shortDramaPrebuffer"
-                    )
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("settings.shortDramaPrebuffer")
-                    .compatOnChange(of: shortDramaBufferMB) { v in BufferSettings.shortDramaMegabytes = v }
-                }
-                .dsRow(vertical: 14)
-                VStack(alignment: .leading, spacing: 12) {
-                    DSRowLabel(title: "长视频预缓冲", icon: "arrow.down.circle", subtitle: "播放时从当前位置向后预先下载到本机，弱网下拖动/连续观看更流畅；短剧仍按预加载后续 3–4 集")
-                    SegmentedTabs(items: BufferSettings.options, selection: $bufferMB, label: { BufferSettings.label($0) }, idPrefix: "settings.prebuffer")
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("settings.prebuffer")
-                        .compatOnChange(of: bufferMB) { v in BufferSettings.megabytes = v }
-                }
-                .dsRow(vertical: 14)
-                DSToggleRow("去广告", isOn: Binding(get: { adStrip }, set: { adStrip = $0; HLSAdFilter.enabled = $0 }), icon: "nosign",
-                            subtitle: "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、AES 片源中的明文短片段、重复片段）；不会整段丢弃正片的分段标记")
-                    .accessibilityIdentifier("settings.adstrip")
-            }
-            Group {
-                VStack(alignment: .leading, spacing: 12) {
-                    DSRowLabel(title: "播放内核", icon: "cpu", subtitle: "自动模式按片源格式智能选核并自动回退；选择系统播放器（原生画中画、低功耗）或 MPVKit（杜比视界/HDR10/DTS/TrueHD/ASS）后将严格锁定该内核，不会自动切核")
-                    SegmentedTabs(items: Array(PlayerEngineKind.allCases), selection: Binding(get: { engineKind }, set: { engineKind = $0; PlayerEngineSettings.preferred = $0 }),
-                                  label: { $0.label }, idPrefix: "settings.engine")
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("settings.engine")
-                }
-                .dsRow(vertical: 14)
-                VStack(alignment: .leading, spacing: 12) {
-                    DSRowLabel(
-                        title: "实时 GPU 超分默认模式",
-                        icon: "sparkles.rectangle.stack",
-                        subtitle: "基于 MPVKit / libplacebo Metal 着色器实时画质重建，支持原画分屏对比"
-                    )
-                    SegmentedTabs(
-                        items: Array(VideoSRPreset.allCases),
-                        selection: $srSettings.config.preset,
-                        label: \.shortLabel,
-                        idPrefix: "settings.videoSR"
-                    )
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("settings.videoSR")
-                }
-                .dsRow(vertical: 14)
-                DSToggleRow(
-                    "去色带与去块降噪",
-                    isOn: Binding(
-                        get: { srSettings.config.debandEnabled || srSettings.config.deblockEnabled },
-                        set: { on in
-                            srSettings.config.debandEnabled = on
-                            srSettings.config.deblockEnabled = on
-                        }
-                    ),
-                    icon: "wand.and.stars",
-                    subtitle: "减少低码率暗场色带断层与压缩块噪点"
-                )
-                .accessibilityIdentifier("settings.videoSR.denoise")
-                DSToggleRow(
-                    "4K 片源智能跳过超分",
-                    isOn: $srSettings.config.smartAutoActivate,
-                    icon: "4k.tv",
-                    subtitle: "检测到 2160p 及以上高分辨率片源时自动跳过超分以降低发热"
-                )
-                .accessibilityIdentifier("settings.videoSR.smartAuto")
-                DSRow("清空预缓冲缓存", icon: "externaldrive.badge.xmark", subtitle: "上限 2GB", value: ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)) {
-                    Task {
-                        PrefetchStore.shared.clearAll()
-                        cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value
-                        message = "已清空预缓冲缓存"
-                    }
-                }
-                DSLinkRow(
-                    "实时追更与源健康中心",
-                    route: Route.subscriptionCenter,
-                    icon: "bell.badge.waveform",
-                    value: realtimeSubs.totalUnreadCount > 0 ? "+\(realtimeSubs.totalUnreadCount) 新集" : nil
-                )
-            }
-        }
-    }
-
-    private var danmakuPreferences: some View {
-        DSSection("全局弹幕偏好", separatorInset: 58) {
-            DSToggleRow("默认开启弹幕", isOn: $danmaku.enabled, icon: "text.bubble", subtitle: "进入播放器时默认展示顶部弹幕流")
-            VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: "弹幕显示区域", icon: "rectangle.topthird.inset.filled", subtitle: "限制弹幕仅在画面顶部指定占比内滚动，避免遮挡主角")
-                SegmentedTabs(
-                    items: Array(DanmakuSettings.Area.allCases),
-                    selection: $danmaku.area,
-                    label: { $0.label },
-                    idPrefix: "settings.dm.area"
-                )
-            }
-            .dsRow(vertical: 14)
-            VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: "弹幕滚动速度", icon: "hare", subtitle: "调整弹幕横穿画面的默认流速", value: "\(danmaku.speed.label) · \(danmaku.speed.durationLabel)")
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 6)], spacing: 6) {
-                    ForEach(DanmakuSettings.Speed.allCases) { item in
-                        let on = danmaku.speed == item
-                        Button {
-                            if !on {
-                                UISelectionFeedbackGenerator().selectionChanged()
-                                danmaku.speed = item
-                            }
-                        } label: {
-                            Text(item.label)
-                                .font(.system(size: 12.5, weight: on ? .semibold : .regular))
-                                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 34)
-                                .background(
-                                    on ? STVTheme.accent.opacity(0.16) : STVTheme.elevated,
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(on ? STVTheme.accent.opacity(0.55) : STVTheme.text.opacity(0.10), lineWidth: 0.8)
-                                )
-                        }
-                        .buttonStyle(PressScale())
-                        .accessibilityIdentifier("settings.dm.speed.\(item.id)")
-                    }
-                }
-            }
-            .dsRow(vertical: 14)
-            VStack(alignment: .leading, spacing: 8) {
-                DSRowLabel(title: "弹幕不透明度", icon: "circle.lefthalf.filled", value: "\(Int((danmaku.opacity * 100).rounded()))%")
-                Slider(value: $danmaku.opacity, in: 0.20...1.0, step: 0.05)
-                    .tint(STVTheme.accent)
-            }
-            .dsRow(vertical: 12)
-            VStack(alignment: .leading, spacing: 10) {
-                DSRowLabel(
-                    title: "弹幕字号缩放",
-                    icon: "textformat.size",
-                    value: "\(Int((danmaku.fontScale * 100).rounded()))% · \(Int(danmaku.fontPoints.rounded())) pt"
-                )
-                Slider(value: $danmaku.fontScale, in: DanmakuSettings.minFontScale...DanmakuSettings.maxFontScale, step: 0.05)
-                    .tint(STVTheme.accent)
-                HStack(spacing: 6) {
-                    ForEach(DanmakuSettings.fontScalePresets, id: \.label) { preset in
-                        let on = abs(danmaku.fontScale - preset.scale) < 0.05
-                        Button {
-                            UISelectionFeedbackGenerator().selectionChanged()
-                            danmaku.fontScale = preset.scale
-                        } label: {
-                            Text(preset.label)
-                                .font(.system(size: 12, weight: on ? .semibold : .regular))
-                                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 30)
-                                .background(
-                                    on ? STVTheme.accent.opacity(0.16) : STVTheme.elevated,
-                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .strokeBorder(on ? STVTheme.accent.opacity(0.55) : STVTheme.text.opacity(0.10), lineWidth: 0.8)
-                                )
-                        }
-                        .buttonStyle(PressScale())
-                    }
-                }
-            }
-            .dsRow(vertical: 12)
-            DSToggleRow("智能防挡字幕", isOn: $danmaku.avoidSubtitle, icon: "captions.bubble", subtitle: "自动避开底部字幕显示区")
-        }
     }
 
     private var privacy: some View {
@@ -397,7 +139,9 @@ struct SourcesView: View {
         }
 
         var body: some View {
-            DSSheet("18+ 片源管理", subtitle: "共 \(adultPlugins.count + adultCMS.count) 个匹配片源", onClose: { dismiss() }) {
+            let plugins = adultPlugins
+            let sites = adultCMS
+            DSSheet("18+ 片源管理", subtitle: "共 \(plugins.count + sites.count) 个匹配片源", onClose: { dismiss() }) {
                 List {
                     Group {
                         DSTextField("搜索 18+ 插件或采集站…", text: $query, icon: "magnifyingglass")
@@ -406,14 +150,14 @@ struct SourcesView: View {
                         HStack(spacing: 8) {
                             Button {
                                 DS.tick()
-                                pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), true)
-                                for c in adultCMS { cmsStore.setEnabled(c.key, true) }
+                                pluginStore.setEnabledBatch(Set(plugins.map(\.id)), true)
+                                for c in sites { cmsStore.setEnabled(c.key, true) }
                             } label: { PillButtonPlain(title: "当前全开", expand: true) }
                             .buttonStyle(PressScale())
                             Button {
                                 DS.tick()
-                                pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), false)
-                                for c in adultCMS { cmsStore.setEnabled(c.key, false) }
+                                pluginStore.setEnabledBatch(Set(plugins.map(\.id)), false)
+                                for c in sites { cmsStore.setEnabled(c.key, false) }
                             } label: { PillButtonPlain(title: "当前全停", expand: true) }
                             .buttonStyle(PressScale())
                         }
@@ -422,7 +166,7 @@ struct SourcesView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
 
-                    ForEach(adultPlugins) { p in
+                    ForEach(plugins) { p in
                         DSToggleRow(
                             p.manifest.name,
                             isOn: Binding(get: { p.enabled }, set: { pluginStore.setEnabled(p.id, $0) }),
@@ -432,7 +176,7 @@ struct SourcesView: View {
                         .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
                         .listRowBackground(STVTheme.card)
                     }
-                    ForEach(adultCMS) { c in
+                    ForEach(sites) { c in
                         DSToggleRow(
                             c.name,
                             isOn: Binding(get: { c.enabled }, set: { cmsStore.setEnabled(c.key, $0) }),
@@ -469,6 +213,426 @@ struct SourcesView: View {
     }
 }
 
+// MARK: - Isolated Settings Sections
+// Each block observes only the store it displays so SR toggles, danmaku sliders, or subscription polls never invalidate the whole page.
+
+private struct SourcesHomeOrderRow: View {
+    @Binding var showHomeOrder: Bool
+    @ObservedObject private var gate = SourceGate.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
+    @ObservedObject private var cmsStore = CMSStore.shared
+
+    var body: some View {
+        let all = HomeSource.all
+        let summary = all.prefix(4).map(\.label).joined(separator: " · ") + (all.count > 4 ? "…" : "")
+        DSRow("首页来源排序", icon: "arrow.up.arrow.down", subtitle: summary, value: gate.homeOrder.isEmpty ? "默认" : "自定义", chevron: true) {
+            showHomeOrder = true
+        }
+        .accessibilityIdentifier("sources.homeOrder")
+    }
+}
+
+private struct SourcesAdultSection: View {
+    @Binding var showAdultManage: Bool
+    @Binding var message: String?
+    @ObservedObject private var gate = SourceGate.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
+    @ObservedObject private var cmsStore = CMSStore.shared
+
+    var body: some View {
+        let adultPlugins = pluginStore.plugins.filter { $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type) }
+        let adultCMS = gate.enableCMS ? cmsStore.sites.filter { $0.adult && $0.origin != "TVBox" && !$0.origin.hasPrefix("TVBox") } : []
+        let adultTotal = adultPlugins.count + adultCMS.count
+        if adultTotal > 0 {
+            let adultEnabledCount = adultPlugins.filter(\.enabled).count + adultCMS.filter(\.enabled).count
+            DSSection("18+ 片源（默认隐藏）", separatorInset: 58) {
+                DSRow(
+                    "管理 18+ 片源",
+                    icon: "lock.shield",
+                    subtitle: "支持搜索过滤与一键全开 / 全停，避免长列表占屏",
+                    value: "已启用 \(adultEnabledCount)/\(adultTotal)",
+                    chevron: true
+                ) {
+                    showAdultManage = true
+                }
+                if adultEnabledCount > 0 {
+                    DSRow("一键停用全部 18+ 片源", icon: "pause.circle", subtitle: "保留已装插件，仅暂停首页与搜剧展示") {
+                        pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), false)
+                        for c in adultCMS where c.enabled { cmsStore.setEnabled(c.key, false) }
+                        message = "已停用全部 \(adultEnabledCount) 个 18+ 片源"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Loads playback UserDefaults keys once per view lifetime (`@StateObject`), avoiding repeated defaults reads on scroll or parent re-renders.
+@MainActor
+private final class SourcesPlaybackPrefs: ObservableObject {
+    nonisolated static let rateOptions: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    nonisolated static let engineOptions = Array(PlayerEngineKind.allCases)
+
+    @Published var defaultRate: Double {
+        didSet {
+            guard defaultRate != oldValue else { return }
+            UserDefaults.standard.set(defaultRate, forKey: "stv.player.rate")
+        }
+    }
+    @Published var autoNext: Bool {
+        didSet {
+            guard autoNext != oldValue else { return }
+            UserDefaults.standard.set(autoNext, forKey: "stv.player.autoNext")
+        }
+    }
+    @Published var autoNextDrama: Bool {
+        didSet {
+            guard autoNextDrama != oldValue else { return }
+            UserDefaults.standard.set(autoNextDrama, forKey: "stv.player.autoNextDrama")
+        }
+    }
+    @Published var backgroundPlay: Bool {
+        didSet {
+            guard backgroundPlay != oldValue else { return }
+            UserDefaults.standard.set(backgroundPlay, forKey: "stv.player.backgroundPlay")
+        }
+    }
+    @Published var shortDramaBufferMB: Int {
+        didSet {
+            guard shortDramaBufferMB != oldValue else { return }
+            BufferSettings.shortDramaMegabytes = shortDramaBufferMB
+        }
+    }
+    @Published var bufferMB: Int {
+        didSet {
+            guard bufferMB != oldValue else { return }
+            BufferSettings.megabytes = bufferMB
+        }
+    }
+    @Published var adStrip: Bool {
+        didSet {
+            guard adStrip != oldValue else { return }
+            HLSAdFilter.enabled = adStrip
+        }
+    }
+    @Published var engineKind: PlayerEngineKind {
+        didSet {
+            guard engineKind != oldValue else { return }
+            PlayerEngineSettings.preferred = engineKind
+        }
+    }
+
+    init() {
+        let ud = UserDefaults.standard
+        let savedRate = ud.double(forKey: "stv.player.rate")
+        if savedRate > 0 {
+            defaultRate = Self.rateOptions.min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0
+        } else {
+            defaultRate = 1.0
+        }
+        autoNext = ud.object(forKey: "stv.player.autoNext") as? Bool ?? true
+        autoNextDrama = ud.object(forKey: "stv.player.autoNextDrama") as? Bool ?? true
+        backgroundPlay = ud.bool(forKey: "stv.player.backgroundPlay")
+        shortDramaBufferMB = BufferSettings.shortDramaMegabytes
+        bufferMB = BufferSettings.megabytes
+        adStrip = HLSAdFilter.enabled
+        engineKind = PlayerEngineSettings.preferred
+    }
+
+    nonisolated static func rateLabel(_ rate: Double) -> String {
+        switch rate {
+        case 0.75: return "0.75×"
+        case 1.0: return "1.0×"
+        case 1.25: return "1.25×"
+        case 1.5: return "1.5×"
+        case 2.0: return "2.0×"
+        default:
+            return String(format: rate.truncatingRemainder(dividingBy: 1) == 0 ? "%.1f×" : "%.2f×", rate)
+        }
+    }
+}
+
+private struct SourcesPlaybackSection: View {
+    @Binding var message: String?
+    @StateObject private var prefs = SourcesPlaybackPrefs()
+
+    var body: some View {
+        DSSection("播放设置", separatorInset: 58) {
+            Group {
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(title: "默认播放倍速", icon: "speedometer", subtitle: "打开任意剧集时默认生效，支持播放器内随时微调")
+                    SegmentedTabs(
+                        items: SourcesPlaybackPrefs.rateOptions,
+                        selection: $prefs.defaultRate,
+                        label: { SourcesPlaybackPrefs.rateLabel($0) },
+                        idPrefix: "settings.rate"
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings.rate")
+                }
+                .dsRow(vertical: 14)
+                DSToggleRow("自动连播下一集", isOn: $prefs.autoNext, icon: "play.square.stack", subtitle: "当前集播完自动切至下一集")
+                DSToggleRow("播完连刷推荐", isOn: $prefs.autoNextDrama, icon: "sparkles.tv", subtitle: "追完最后一集后自动衔接下一部推荐短剧")
+                DSToggleRow("后台播放（熄屏听剧）", isOn: $prefs.backgroundPlay, icon: "headphones", subtitle: "切到后台或锁屏时保持音频继续播放，不中断连播")
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(title: "短剧极速预加载缓存", icon: "bolt.circle", subtitle: "提前并发预热短剧后续分集首片，切集秒开")
+                    SegmentedTabs(
+                        items: BufferSettings.shortDramaOptions,
+                        selection: $prefs.shortDramaBufferMB,
+                        label: { BufferSettings.label($0) },
+                        idPrefix: "settings.shortDramaPrebuffer"
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings.shortDramaPrebuffer")
+                }
+                .dsRow(vertical: 14)
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(title: "长视频预缓冲", icon: "arrow.down.circle", subtitle: "播放时从当前位置向后预先下载到本机，弱网下拖动/连续观看更流畅；短剧仍按预加载后续 3–4 集")
+                    SegmentedTabs(
+                        items: BufferSettings.options,
+                        selection: $prefs.bufferMB,
+                        label: { BufferSettings.label($0) },
+                        idPrefix: "settings.prebuffer"
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings.prebuffer")
+                }
+                .dsRow(vertical: 14)
+                DSToggleRow("去广告", isOn: $prefs.adStrip, icon: "nosign",
+                            subtitle: "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、AES 片源中的明文短片段、重复片段）；不会整段丢弃正片的分段标记")
+                    .accessibilityIdentifier("settings.adstrip")
+            }
+            Group {
+                VStack(alignment: .leading, spacing: 12) {
+                    DSRowLabel(title: "播放内核", icon: "cpu", subtitle: "自动模式按片源格式智能选核并自动回退；选择系统播放器（原生画中画、低功耗）或 MPVKit（杜比视界/HDR10/DTS/TrueHD/ASS）后将严格锁定该内核，不会自动切核")
+                    SegmentedTabs(
+                        items: SourcesPlaybackPrefs.engineOptions,
+                        selection: $prefs.engineKind,
+                        label: { $0.label },
+                        idPrefix: "settings.engine"
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings.engine")
+                }
+                .dsRow(vertical: 14)
+                SourcesVideoSRRows()
+                SourcesCacheClearRow(message: $message)
+                SourcesRealtimeSubLink()
+            }
+        }
+    }
+}
+
+private struct SourcesVideoSRRows: View {
+    @ObservedObject private var srSettings = VideoSRSettings.shared
+    private static let presetOptions = Array(VideoSRPreset.allCases)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(
+                    title: "实时 GPU 超分默认模式",
+                    icon: "sparkles.rectangle.stack",
+                    subtitle: "基于 MPVKit / libplacebo Metal 着色器实时画质重建，支持原画分屏对比"
+                )
+                SegmentedTabs(
+                    items: Self.presetOptions,
+                    selection: $srSettings.config.preset,
+                    label: \.shortLabel,
+                    idPrefix: "settings.videoSR"
+                )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("settings.videoSR")
+            }
+            .dsRow(vertical: 14)
+            Hairline().padding(.leading, 58)
+            DSToggleRow(
+                "去色带与去块降噪",
+                isOn: Binding(
+                    get: { srSettings.config.debandEnabled || srSettings.config.deblockEnabled },
+                    set: { on in
+                        var next = srSettings.config
+                        guard next.debandEnabled != on || next.deblockEnabled != on else { return }
+                        next.debandEnabled = on
+                        next.deblockEnabled = on
+                        srSettings.config = next
+                    }
+                ),
+                icon: "wand.and.stars",
+                subtitle: "减少低码率暗场色带断层与压缩块噪点"
+            )
+            .accessibilityIdentifier("settings.videoSR.denoise")
+            Hairline().padding(.leading, 58)
+            DSToggleRow(
+                "4K 片源智能跳过超分",
+                isOn: $srSettings.config.smartAutoActivate,
+                icon: "4k.tv",
+                subtitle: "检测到 2160p 及以上高分辨率片源时自动跳过超分以降低发热"
+            )
+            .accessibilityIdentifier("settings.videoSR.smartAuto")
+        }
+    }
+}
+
+private struct SourcesCacheClearRow: View {
+    @Binding var message: String?
+    @State private var cacheLabel = "0 KB"
+
+    @MainActor
+    private static let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+
+    var body: some View {
+        DSRow("清空预缓冲缓存", icon: "externaldrive.badge.xmark", subtitle: "上限 2GB", value: cacheLabel) {
+            Task {
+                let bytes = await Task.detached {
+                    PrefetchStore.shared.clearAll()
+                    return PrefetchStore.shared.totalBytes()
+                }.value
+                cacheLabel = Self.byteFormatter.string(fromByteCount: bytes)
+                message = "已清空预缓冲缓存"
+            }
+        }
+        .task {
+            let bytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value
+            cacheLabel = Self.byteFormatter.string(fromByteCount: bytes)
+        }
+    }
+}
+
+private struct SourcesRealtimeSubLink: View {
+    @ObservedObject private var realtimeSubs = RealtimeSubscriptionEngine.shared
+    @ObservedObject private var gate = SourceGate.shared
+
+    var body: some View {
+        let unread = realtimeSubs.visibleTotalUnreadCount
+        DSLinkRow(
+            "实时追更与源健康中心",
+            route: Route.subscriptionCenter,
+            icon: "bell.badge.waveform",
+            value: unread > 0 ? "+\(unread) 新集" : nil
+        )
+    }
+}
+
+private struct SourcesDanmakuSection: View {
+    @ObservedObject private var danmaku = DanmakuSettings.shared
+    private static let areaOptions = Array(DanmakuSettings.Area.allCases)
+    private static let speedOptions = Array(DanmakuSettings.Speed.allCases)
+    private static let speedColumns = [GridItem(.adaptive(minimum: 68), spacing: 6)]
+
+    var body: some View {
+        DSSection("全局弹幕偏好", separatorInset: 58) {
+            DSToggleRow("默认开启弹幕", isOn: $danmaku.enabled, icon: "text.bubble", subtitle: "进入播放器时默认展示顶部弹幕流")
+            VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(title: "弹幕显示区域", icon: "rectangle.topthird.inset.filled", subtitle: "限制弹幕仅在画面顶部指定占比内滚动，避免遮挡主角")
+                SegmentedTabs(
+                    items: Self.areaOptions,
+                    selection: $danmaku.area,
+                    label: { $0.label },
+                    idPrefix: "settings.dm.area"
+                )
+            }
+            .dsRow(vertical: 14)
+            VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(title: "弹幕滚动速度", icon: "hare", subtitle: "调整弹幕横穿画面的默认流速", value: "\(danmaku.speed.label) · \(danmaku.speed.durationLabel)")
+                LazyVGrid(columns: Self.speedColumns, spacing: 6) {
+                    ForEach(Self.speedOptions) { item in
+                        let on = danmaku.speed == item
+                        Button {
+                            if !on {
+                                UISelectionFeedbackGenerator().selectionChanged()
+                                danmaku.speed = item
+                            }
+                        } label: {
+                            Text(item.label)
+                                .font(.system(size: 12.5, weight: on ? .semibold : .regular))
+                                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 34)
+                                .background(
+                                    on ? STVTheme.accent.opacity(0.16) : STVTheme.elevated,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(on ? STVTheme.accent.opacity(0.55) : STVTheme.text.opacity(0.10), lineWidth: 0.8)
+                                )
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityIdentifier("settings.dm.speed.\(item.id)")
+                    }
+                }
+            }
+            .dsRow(vertical: 14)
+            VStack(alignment: .leading, spacing: 8) {
+                DSRowLabel(title: "弹幕不透明度", icon: "circle.lefthalf.filled", value: "\(Int((danmaku.opacity * 100).rounded()))%")
+                Slider(value: $danmaku.opacity, in: 0.20...1.0, step: 0.05)
+                    .tint(STVTheme.accent)
+            }
+            .dsRow(vertical: 12)
+            VStack(alignment: .leading, spacing: 10) {
+                DSRowLabel(
+                    title: "弹幕字号缩放",
+                    icon: "textformat.size",
+                    value: "\(Int((danmaku.fontScale * 100).rounded()))% · \(Int(danmaku.fontPoints.rounded())) pt"
+                )
+                Slider(value: $danmaku.fontScale, in: DanmakuSettings.minFontScale...DanmakuSettings.maxFontScale, step: 0.05)
+                    .tint(STVTheme.accent)
+                HStack(spacing: 6) {
+                    ForEach(DanmakuSettings.fontScalePresets, id: \.label) { preset in
+                        let on = abs(danmaku.fontScale - preset.scale) < 0.05
+                        Button {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            danmaku.fontScale = preset.scale
+                        } label: {
+                            Text(preset.label)
+                                .font(.system(size: 12, weight: on ? .semibold : .regular))
+                                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(
+                                    on ? STVTheme.accent.opacity(0.16) : STVTheme.elevated,
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(on ? STVTheme.accent.opacity(0.55) : STVTheme.text.opacity(0.10), lineWidth: 0.8)
+                                )
+                        }
+                        .buttonStyle(PressScale())
+                    }
+                }
+            }
+            .dsRow(vertical: 12)
+            DSToggleRow("智能防挡字幕", isOn: $danmaku.avoidSubtitle, icon: "captions.bubble", subtitle: "自动避开底部字幕显示区")
+        }
+    }
+}
+
+private enum BundleLicenseCache {
+    private static let lock = NSLock()
+    private static var cache: [String: String] = [:]
+
+    static func text(_ name: String, fallback: String) -> String {
+        lock.lock()
+        if let hit = cache[name] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        let loaded = Bundle.main.url(forResource: name, withExtension: "txt")
+            .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? fallback
+        lock.lock()
+        cache[name] = loaded
+        lock.unlock()
+        return loaded
+    }
+}
+
 /// AetherEngine (LGPL-3.0 + App Store exception, statically linked) and the libraries it brings:
 /// FFmpeg/libzvbi (LGPL, dynamic AetherLib*.framework), dav1d, zimg, libdovi.
 struct PlayerCoreLicenses: View {
@@ -500,7 +664,7 @@ struct PlayerCoreLicenses: View {
              files: ["CPython-LICENSE", "CPython-components"]),
     ]
     private func text(_ f: String) -> String {
-        Bundle.main.url(forResource: f, withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? f
+        BundleLicenseCache.text(f, fallback: f)
     }
     var body: some View {
         ForEach(items) { it in
@@ -531,8 +695,7 @@ struct LicensesView: View {
     @State private var expanded = false
     @State private var qjsExpanded = false
     private var licenseText: String {
-        Bundle.main.url(forResource: "UAV-Downloader-LICENSE", withExtension: "txt")
-            .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "Apache License 2.0 — https://www.apache.org/licenses/LICENSE-2.0"
+        BundleLicenseCache.text("UAV-Downloader-LICENSE", fallback: "Apache License 2.0 — https://www.apache.org/licenses/LICENSE-2.0")
     }
     var body: some View {
         ScrollView {
@@ -582,7 +745,7 @@ struct LicensesView: View {
                     Text("插件运行时（v0.10.1，源码内置于 Packages/QuickJS，未修改；沙箱封装 idj_sandbox.c 为本应用代码）。").font(.caption).foregroundStyle(STVTheme.secondary)
                     Button { withAnimation(DS.panel) { qjsExpanded.toggle() } } label: { MiniButtonLabel(title: qjsExpanded ? "收起许可证全文" : "查看 MIT 全文") }.buttonStyle(PressScale())
                     if qjsExpanded {
-                        Text(Bundle.main.url(forResource: "quickjs-ng-LICENSE", withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "MIT")
+                        Text(BundleLicenseCache.text("quickjs-ng-LICENSE", fallback: "MIT"))
                             .font(.system(.caption2, design: .monospaced)).foregroundStyle(STVTheme.secondary).textSelection(.enabled)
                     }
                 }
@@ -619,9 +782,17 @@ struct SiteLogView: View {
     @State private var summary: [String] = []
     @State private var message: String?
 
+    @MainActor
+    private static let expiryFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    @MainActor
     private static func summarize() -> [String] {
         let jar = HTTPCookieStorage.shared.cookies ?? []
-        let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm"
+        let f = expiryFormatter
         return Sites.all.map { s in
             let hosts = s.siteHosts
             let cookies = jar.filter { c in hosts.contains { CFCookies.domain(c.domain, matches: $0) } }

@@ -118,23 +118,41 @@ final class PrefetchStore: @unchecked Sendable {
     // recent reads without touching the filesystem for each hit.
     private let ramCache = NSCache<NSString, NSData>()
     private let ramLock = NSLock()
-    private var memoryObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
     private var accesses: [String: [String: Date]] = [:]
 
     init(root: URL? = nil) {
-        ramCache.totalCostLimit = 32 * 1_048_576
         self.root = root ?? fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("stv-prefetch", isDirectory: true)
         try? fm.createDirectory(at: self.root, withIntermediateDirectories: true)
-        memoryObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
-        ) { [weak self] _ in self?.purgeRAM() }
+        let center = NotificationCenter.default
+        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.purgeMemoryCache()
+            })
+        }
+        for name in [ProcessInfo.thermalStateDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.updateMemoryLimit()
+            })
+        }
+        updateMemoryLimit()
     }
 
     deinit {
-        if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
-    private func purgeRAM() {
+    private func updateMemoryLimit() {
+        let process = ProcessInfo.processInfo
+        let constrained = process.thermalState != .nominal || process.isLowPowerModeEnabled
+        let limit = (constrained ? 8 : 24) * 1_048_576
+        ramLock.withLock {
+            if limit < ramCache.totalCostLimit { ramCache.removeAllObjects() }
+            ramCache.totalCostLimit = limit
+        }
+    }
+
+    private func purgeMemoryCache() {
         ramLock.withLock { ramCache.removeAllObjects(); accesses.removeAll() }
     }
 
@@ -198,7 +216,7 @@ final class PrefetchStore: @unchecked Sendable {
 
     func clearAll() {
         lock.lock(); defer { lock.unlock() }
-        purgeRAM()
+        purgeMemoryCache()
         try? fm.removeItem(at: root)
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
     }

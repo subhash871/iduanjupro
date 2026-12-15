@@ -285,6 +285,11 @@ final class RealtimeSubscriptionEngine: ObservableObject {
     @discardableResult
     func checkNow(force: Bool = false) async -> Int {
         guard !isCheckingUpdates, !Task.isCancelled else { return 0 }
+        if !force {
+            let process = ProcessInfo.processInfo
+            guard !process.isLowPowerModeEnabled,
+                  process.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else { return 0 }
+        }
         isCheckingUpdates = true
         defer { isCheckingUpdates = false }
         // The store owns its own refresh clock and opt-out setting.
@@ -299,8 +304,8 @@ final class RealtimeSubscriptionEngine: ObservableObject {
         let detected = await withTaskGroup(of: Int.self, returning: Int.self) { group in
             var total = 0
             for (index, drama) in due.enumerated() {
-                if index >= 4, let count = await group.next() { total += count }
-                if index > 0 { try? await Task.sleep(nanoseconds: 120_000_000) }
+                if index >= 2, let count = await group.next() { total += count }
+                if index > 0 { try? await Task.sleep(nanoseconds: 200_000_000) }
                 guard !Task.isCancelled else { break }
                 group.addTask { await self.check(drama) }
             }
@@ -376,7 +381,7 @@ final class RealtimeSubscriptionEngine: ObservableObject {
 
     func startForegroundTimer() {
         guard foregroundTask == nil else { return }
-        foregroundTask = Task { [weak self] in
+        foregroundTask = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled, let minutes = self?.foregroundPollMinutes {
                 do { try await Task.sleep(for: .seconds(TimeInterval(minutes) * 60)) }
                 catch { return }

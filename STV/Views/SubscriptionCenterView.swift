@@ -27,34 +27,18 @@ struct SubscriptionCenterView: View {
     @State private var isProbingHealth = false
     @State private var isRefreshingSubs = false
     @State private var confirmClearFeed = false
+    @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     private var isBusyChecking: Bool {
         engine.isCheckingUpdates || isRefreshingSubs
-    }
-
-    private var visibleTracked: [TrackedDrama] {
-        engine.visibleTrackedDramas
-    }
-
-    private var visibleFeed: [DramaUpdateEvent] {
-        engine.visibleUpdateFeed
-    }
-
-    private var visibleUnreadCount: Int {
-        engine.visibleTotalUnreadCount
-    }
-
-    private var activeTrackedCount: Int {
-        visibleTracked.filter { $0.cadence != .paused && !$0.isCompleted }.count
     }
 
     private var failedSubscriptionCount: Int {
         pluginStore.subscriptions.filter { $0.error != nil }.count
     }
 
-    private var openCircuitCount: Int {
-        let now = Date()
-        return hostHealth.filter { ($0.circuitOpenUntil ?? .distantPast) > now }.count
+    private func openCircuitCount(now: Date) -> Int {
+        hostHealth.filter { ($0.circuitOpenUntil ?? .distantPast) > now }.count
     }
 
     private var rollbackablePlugins: [InstalledPlugin] {
@@ -70,9 +54,19 @@ struct SubscriptionCenterView: View {
     }
 
     var body: some View {
+        let now = Date()
+        let visibleTracked = engine.visibleTrackedDramas
+        let visibleFeed = tab == .feed ? engine.visibleUpdateFeed : []
+        let visibleUnreadCount = visibleTracked.reduce(0) { $0 + $1.unreadNewEpisodes }
+        let activeTrackedCount = visibleTracked.reduce(0) { $0 + ($1.cadence != .paused && !$1.isCompleted ? 1 : 0) }
+
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                summaryBanner
+                summaryBanner(
+                    unreadCount: visibleUnreadCount,
+                    activeCount: activeTrackedCount,
+                    now: now
+                )
 
                 SegmentedTabs(
                     items: Tab.allCases,
@@ -85,11 +79,16 @@ struct SubscriptionCenterView: View {
                 Group {
                     switch tab {
                     case .feed:
-                        feedTabContent
+                        feedTabContent(
+                            feedItems: visibleFeed,
+                            trackedCount: visibleTracked.count,
+                            unreadCount: visibleUnreadCount,
+                            now: now
+                        )
                     case .tracked:
-                        trackedTabContent
+                        trackedTabContent(trackedItems: visibleTracked, now: now)
                     case .sources:
-                        sourcesTabContent
+                        sourcesTabContent(now: now)
                     }
                 }
                 .animation(DS.motion(DS.select, reduce: reduceMotion), value: tab)
@@ -120,6 +119,9 @@ struct SubscriptionCenterView: View {
         .dsToast($message, icon: "checkmark.circle.fill", bottom: 16)
         .task {
             await loadHealthSnapshot()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
         .compatOnChange(of: tab) { next in
             if next == .sources {
@@ -156,8 +158,9 @@ struct SubscriptionCenterView: View {
 
     // MARK: - Top Summary Banner
 
-    private var summaryBanner: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func summaryBanner(unreadCount: Int, activeCount: Int, now: Date) -> some View {
+        let waveActive = isBusyChecking && !reduceMotion && !lowPowerMode && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -175,17 +178,17 @@ struct SubscriptionCenterView: View {
                             color: STVTheme.accent.opacity(0.65),
                             lineWidth: 1.6,
                             speed: 1.8,
-                            active: isBusyChecking && !reduceMotion
+                            active: waveActive
                         )
                         .frame(width: 32, height: 7)
-                        Text(summarySubtitle)
+                        Text(summarySubtitle(now: now))
                             .dsFont(12, relativeTo: .caption)
                             .foregroundStyle(STVTheme.secondary)
                             .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 8)
-                if visibleUnreadCount > 0 {
+                if unreadCount > 0 {
                     Button {
                         DS.tick()
                         withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
@@ -207,16 +210,16 @@ struct SubscriptionCenterView: View {
 
             HStack(spacing: 10) {
                 summaryMetricTile(
-                    value: "\(visibleUnreadCount)",
+                    value: "\(unreadCount)",
                     label: "未读新集",
-                    tint: visibleUnreadCount > 0 ? STVTheme.accent : STVTheme.text,
-                    highlighted: visibleUnreadCount > 0
+                    tint: unreadCount > 0 ? STVTheme.accent : STVTheme.text,
+                    highlighted: unreadCount > 0
                 ) {
                     switchTab(.feed)
                 }
 
                 summaryMetricTile(
-                    value: "\(activeTrackedCount)",
+                    value: "\(activeCount)",
                     label: "追更中剧集",
                     tint: STVTheme.text,
                     highlighted: false
@@ -224,7 +227,7 @@ struct SubscriptionCenterView: View {
                     switchTab(.tracked)
                 }
 
-                let health = healthBadgeSummary
+                let health = healthBadgeSummary(now: now)
                 summaryMetricTile(
                     value: health.value,
                     label: "订阅源健康",
@@ -240,24 +243,26 @@ struct SubscriptionCenterView: View {
         .padding(.horizontal, 16)
     }
 
-    private var summarySubtitle: String {
+    private func summarySubtitle(now: Date) -> String {
         if isBusyChecking { return "正在检查剧集新集与订阅源变更…" }
         if let at = engine.lastFullCheckAt {
-            return "上次全量检查 · \(SubTimeFmt.ago(at))"
+            return "上次全量检查 · \(SubTimeFmt.ago(at, relativeTo: now))"
         }
         return "前台每 \(formatMinutes(engine.foregroundPollMinutes)) 自动检测更新"
     }
 
-    private var healthBadgeSummary: (value: String, color: Color) {
+    private func healthBadgeSummary(now: Date) -> (value: String, color: Color) {
         let totalSubs = pluginStore.subscriptions.count
         if totalSubs == 0 && hostHealth.isEmpty {
             return ("未配置", STVTheme.secondary)
         }
-        if failedSubscriptionCount > 0 {
-            return ("\(failedSubscriptionCount) 异常", DSTone.danger)
+        let failed = failedSubscriptionCount
+        if failed > 0 {
+            return ("\(failed) 异常", DSTone.danger)
         }
-        if openCircuitCount > 0 {
-            return ("\(openCircuitCount) 熔断", STVTheme.accentWarm)
+        let openCircuits = openCircuitCount(now: now)
+        if openCircuits > 0 {
+            return ("\(openCircuits) 熔断", STVTheme.accentWarm)
         }
         if totalSubs > 0 {
             return ("\(totalSubs)/\(totalSubs) 正常", STVTheme.ok)
@@ -307,26 +312,25 @@ struct SubscriptionCenterView: View {
     // MARK: - Tab 1: 追更动态
 
     @ViewBuilder
-    private var feedTabContent: some View {
-        let feedItems = visibleFeed
-        let trackedItems = visibleTracked
+    private func feedTabContent(feedItems: [DramaUpdateEvent], trackedCount: Int, unreadCount: Int, now: Date) -> some View {
         if feedItems.isEmpty {
+            let hasFavorites = !library.favorites.isEmpty
             VStack(spacing: 10) {
-                if trackedItems.isEmpty {
+                if trackedCount == 0 {
                     DSEmptyState(
                         "还没有追更动态",
                         systemImage: "bell.badge",
                         message: "将喜欢的剧集加入追更或一键同步收藏夹后，新集上线会实时推送到这里。",
-                        actionTitle: library.favorites.isEmpty ? "立即检查更新" : "同步收藏夹剧集"
+                        actionTitle: hasFavorites ? "同步收藏夹剧集" : "立即检查更新"
                     ) {
                         DS.tick()
-                        if library.favorites.isEmpty {
-                            Task { await triggerDramaCheck(force: true) }
-                        } else {
+                        if hasFavorites {
                             importFavorites()
+                        } else {
+                            Task { await triggerDramaCheck(force: true) }
                         }
                     }
-                    if !library.favorites.isEmpty {
+                    if hasFavorites {
                         Button {
                             DS.tick()
                             Task { await triggerDramaCheck(force: true) }
@@ -340,13 +344,13 @@ struct SubscriptionCenterView: View {
                     DSEmptyState(
                         "暂时没有新集更新",
                         systemImage: "sparkles",
-                        message: "正在监测 \(trackedItems.count) 部追更剧集，有新集时会第一时间展示在这里。",
+                        message: "正在监测 \(trackedCount) 部追更剧集，有新集时会第一时间展示在这里。",
                         actionTitle: engine.isCheckingUpdates ? "正在检查…" : "立即检查更新"
                     ) {
                         DS.tick()
                         Task { await triggerDramaCheck(force: true) }
                     }
-                    if !library.favorites.isEmpty {
+                    if hasFavorites {
                         Button {
                             DS.tick()
                             importFavorites()
@@ -365,8 +369,8 @@ struct SubscriptionCenterView: View {
                     Text("共 \(feedItems.count) 条动态")
                         .dsFont(13, .semibold, relativeTo: .footnote)
                         .foregroundStyle(STVTheme.secondary)
-                    if visibleUnreadCount > 0 {
-                        DSStatus(text: "\(visibleUnreadCount) 未读", tone: .accent)
+                    if unreadCount > 0 {
+                        DSStatus(text: "\(unreadCount) 未读", tone: .accent)
                     }
                     Spacer(minLength: 0)
                     Button {
@@ -383,7 +387,7 @@ struct SubscriptionCenterView: View {
 
                 LazyVStack(spacing: 12) {
                     ForEach(feedItems, id: \.id) { event in
-                        feedCard(event)
+                        feedCard(event, now: now)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -391,7 +395,7 @@ struct SubscriptionCenterView: View {
         }
     }
 
-    private func feedCard(_ event: DramaUpdateEvent) -> some View {
+    private func feedCard(_ event: DramaUpdateEvent, now: Date) -> some View {
         let playIndex = max(0, min(event.previousCount, max(0, event.newCount - 1)))
         let nextEpisodeNumber = playIndex + 1
         let isReplacement = event.deltaCount == 0
@@ -426,7 +430,7 @@ struct SubscriptionCenterView: View {
                                 .foregroundStyle(STVTheme.text)
                                 .lineLimit(1)
                             Spacer(minLength: 6)
-                            Text(SubTimeFmt.ago(event.detectedAt))
+                            Text(SubTimeFmt.ago(event.detectedAt, relativeTo: now))
                                 .dsFont(11.5, relativeTo: .caption)
                                 .foregroundStyle(STVTheme.tertiary)
                                 .lineLimit(1)
@@ -529,7 +533,8 @@ struct SubscriptionCenterView: View {
     // MARK: - Tab 2: 我的追更
 
     @ViewBuilder
-    private var trackedTabContent: some View {
+    private func trackedTabContent(trackedItems: [TrackedDrama], now: Date) -> some View {
+        let favoritesCount = library.favorites.count
         VStack(alignment: .leading, spacing: 18) {
             DSSection("追更自动化", separatorInset: 58) {
                 DSToggleRow(
@@ -579,25 +584,24 @@ struct SubscriptionCenterView: View {
                 DSRow(
                     "一键导入收藏夹",
                     icon: "square.and.arrow.down.on.square",
-                    subtitle: library.favorites.isEmpty
+                    subtitle: favoritesCount == 0
                         ? "当前收藏夹为空，先去详情页点 ♥ 收藏剧集"
-                        : "将当前 \(library.favorites.count) 部收藏剧集同步到追更列表",
-                    value: library.favorites.isEmpty ? "暂无" : "同步 \(library.favorites.count) 部",
-                    chevron: !library.favorites.isEmpty
+                        : "将当前 \(favoritesCount) 部收藏剧集同步到追更列表",
+                    value: favoritesCount == 0 ? "暂无" : "同步 \(favoritesCount) 部",
+                    chevron: favoritesCount > 0
                 ) {
                     DS.tick()
                     importFavorites()
                 }
-                .disabled(library.favorites.isEmpty)
+                .disabled(favoritesCount == 0)
             }
 
-            let trackedItems = visibleTracked
             if trackedItems.isEmpty {
                 DSEmptyState(
                     "还没有正在追更的剧集",
                     systemImage: "tv.badge.wifi",
                     message: "开启「收藏剧集自动加入追更」，或点上方按钮一键导入现有收藏夹。",
-                    actionTitle: library.favorites.isEmpty ? nil : "一键导入收藏夹"
+                    actionTitle: favoritesCount == 0 ? nil : "一键导入收藏夹"
                 ) {
                     DS.tick()
                     importFavorites()
@@ -608,7 +612,7 @@ struct SubscriptionCenterView: View {
 
                     LazyVStack(spacing: 12) {
                         ForEach(trackedItems, id: \.id) { drama in
-                            trackedDramaCard(drama)
+                            trackedDramaCard(drama, now: now)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -617,7 +621,7 @@ struct SubscriptionCenterView: View {
         }
     }
 
-    private func trackedDramaCard(_ drama: TrackedDrama) -> some View {
+    private func trackedDramaCard(_ drama: TrackedDrama, now: Date) -> some View {
         let landscape = drama.series.isLandscapeCover
         let coverW: CGFloat = landscape ? 88 : 58
         let coverH: CGFloat = landscape ? 58 : 80
@@ -679,7 +683,7 @@ struct SubscriptionCenterView: View {
                         }
 
                         if let checked = drama.lastCheckedAt {
-                            Text("上次检查 \(SubTimeFmt.ago(checked))")
+                            Text("上次检查 \(SubTimeFmt.ago(checked, relativeTo: now))")
                                 .dsFont(11, relativeTo: .caption2)
                                 .foregroundStyle(STVTheme.tertiary)
                                 .lineLimit(1)
@@ -798,15 +802,16 @@ struct SubscriptionCenterView: View {
 
     // MARK: - Tab 3: 片源订阅与健康
 
-    private var sourcesTabContent: some View {
-        VStack(alignment: .leading, spacing: 20) {
+    private func sourcesTabContent(now: Date) -> some View {
+        let rollbackable = rollbackablePlugins
+        return VStack(alignment: .leading, spacing: 20) {
             subscriptionSettingsSection
-            subscriptionStatusSection
-            changeTimelineSection
-            if !rollbackablePlugins.isEmpty {
-                rollbackSection
+            subscriptionStatusSection(now: now)
+            changeTimelineSection(now: now)
+            if !rollbackable.isEmpty {
+                rollbackSection(rollbackable)
             }
-            healthMatrixSection
+            healthMatrixSection(now: now)
         }
     }
 
@@ -885,7 +890,7 @@ struct SubscriptionCenterView: View {
         }
     }
 
-    private var subscriptionStatusSection: some View {
+    private func subscriptionStatusSection(now: Date) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             DSSectionHeader(
                 title: "订阅源状态",
@@ -933,7 +938,7 @@ struct SubscriptionCenterView: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(pluginStore.subscriptions.enumerated()), id: \.element.url) { idx, sub in
-                        subscriptionRow(sub)
+                        subscriptionRow(sub, now: now)
                         if idx < pluginStore.subscriptions.count - 1 {
                             Hairline().padding(.leading, 34)
                         }
@@ -953,7 +958,7 @@ struct SubscriptionCenterView: View {
         }
     }
 
-    private func subscriptionRow(_ sub: PluginSubscription) -> some View {
+    private func subscriptionRow(_ sub: PluginSubscription, now: Date) -> some View {
         let host = URL(string: sub.url)?.host ?? sub.url
         let displayName = sub.name.isEmpty ? host : sub.name
         let hit304 = sub.lastDiffSummary?.contains("304") == true
@@ -1002,7 +1007,7 @@ struct SubscriptionCenterView: View {
                     }
                     if let fetched = sub.fetchedAt {
                         Text("·")
-                        Text(SubTimeFmt.ago(fetched))
+                        Text(SubTimeFmt.ago(fetched, relativeTo: now))
                     }
                 }
                 .dsFont(11.5, relativeTo: .caption2)
@@ -1014,7 +1019,7 @@ struct SubscriptionCenterView: View {
         .padding(.vertical, 12)
     }
 
-    private var changeTimelineSection: some View {
+    private func changeTimelineSection(now: Date) -> some View {
         let events = Array(pluginStore.lastSubscriptionEvents.prefix(12))
         return VStack(alignment: .leading, spacing: 10) {
             DSSectionHeader(
@@ -1037,7 +1042,7 @@ struct SubscriptionCenterView: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(events.enumerated()), id: \.element.id) { idx, ev in
-                        timelineEventRow(ev, isLast: idx == events.count - 1)
+                        timelineEventRow(ev, isLast: idx == events.count - 1, now: now)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -1048,7 +1053,7 @@ struct SubscriptionCenterView: View {
         }
     }
 
-    private func timelineEventRow(_ ev: SubscriptionChangeEvent, isLast: Bool) -> some View {
+    private func timelineEventRow(_ ev: SubscriptionChangeEvent, isLast: Bool, now: Date) -> some View {
         let dotColor: Color = {
             if ev.unchanged304 { return STVTheme.ok }
             if !ev.removedPlugins.isEmpty && ev.addedPlugins.isEmpty && ev.updatedPlugins.isEmpty {
@@ -1080,7 +1085,7 @@ struct SubscriptionCenterView: View {
                         .foregroundStyle(STVTheme.text)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(SubTimeFmt.ago(ev.occurredAt))
+                    Text(SubTimeFmt.ago(ev.occurredAt, relativeTo: now))
                         .dsFont(11, relativeTo: .caption2)
                         .foregroundStyle(STVTheme.tertiary)
                 }
@@ -1111,13 +1116,13 @@ struct SubscriptionCenterView: View {
         }
     }
 
-    private var rollbackSection: some View {
+    private func rollbackSection(_ plugins: [InstalledPlugin]) -> some View {
         DSSection(
             "插件版本安全回滚",
             footer: "热更新或手动升级插件后若出现片源异常，可一键回退到上一个可用版本。",
             separatorInset: 58
         ) {
-            ForEach(rollbackablePlugins) { plugin in
+            ForEach(plugins) { plugin in
                 HStack(spacing: 12) {
                     IconWell(
                         systemName: "arrow.uturn.backward.circle",
@@ -1159,7 +1164,7 @@ struct SubscriptionCenterView: View {
         }
     }
 
-    private var healthMatrixSection: some View {
+    private func healthMatrixSection(now: Date) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             DSSectionHeader(
                 title: "CDN / 节点实时健康矩阵",
@@ -1208,9 +1213,9 @@ struct SubscriptionCenterView: View {
                 .dsCard(18)
                 .padding(.horizontal, 16)
             } else if !hostHealth.isEmpty {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(hostHealth.enumerated()), id: \.element.host) { idx, metric in
-                        hostHealthRow(metric)
+                        hostHealthRow(metric, now: now)
                         if idx < hostHealth.count - 1 {
                             Hairline().padding(.leading, 14)
                         }
@@ -1225,7 +1230,7 @@ struct SubscriptionCenterView: View {
                     if lOk != rOk { return lOk }
                     return lhs.value < rhs.value
                 }
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(sortedProbe.enumerated()), id: \.element.key) { idx, pair in
                         HStack(spacing: 10) {
                             Circle()
@@ -1255,8 +1260,7 @@ struct SubscriptionCenterView: View {
         }
     }
 
-    private func hostHealthRow(_ metric: HostHealthMetric) -> some View {
-        let now = Date()
+    private func hostHealthRow(_ metric: HostHealthMetric, now: Date) -> some View {
         let circuitOpen = (metric.circuitOpenUntil ?? .distantPast) > now
         let normScore = normalizedScore(metric.score)
         let pct = Int((normScore * 100.0).rounded())
@@ -1340,9 +1344,9 @@ struct SubscriptionCenterView: View {
             message = "当前没有可同步的收藏剧集"
             return
         }
-        let before = visibleTracked.count
+        let before = engine.visibleTrackedDramas.count
         engine.syncWithFavorites(favs, includeExcluded: true)
-        let added = max(0, visibleTracked.count - before)
+        let added = max(0, engine.visibleTrackedDramas.count - before)
         if added > 0 {
             message = "已同步收藏夹，新增 \(added) 部剧集至追更列表"
         } else {
@@ -1362,12 +1366,13 @@ struct SubscriptionCenterView: View {
 
     private func triggerDramaCheck(force: Bool) async {
         let updated = await engine.checkNow(force: force)
+        let trackedCount = engine.visibleTrackedDramas.count
         if updated > 0 {
             message = "检查完成，发现 \(updated) 部剧集有新集更新"
-        } else if visibleTracked.isEmpty {
+        } else if trackedCount == 0 {
             message = "暂无追更剧集，可先导入收藏夹"
         } else {
-            message = "已检查全部 \(visibleTracked.count) 部追更剧集，暂无新集"
+            message = "已检查全部 \(trackedCount) 部追更剧集，暂无新集"
         }
     }
 
@@ -1510,9 +1515,9 @@ private enum SubTimeFmt {
         return f
     }()
 
-    static func ago(_ date: Date) -> String {
-        let diff = Date().timeIntervalSince(date)
+    static func ago(_ date: Date, relativeTo now: Date = Date()) -> String {
+        let diff = now.timeIntervalSince(date)
         if diff < 45 { return "刚刚" }
-        return relative.localizedString(for: date, relativeTo: Date())
+        return relative.localizedString(for: date, relativeTo: now)
     }
 }

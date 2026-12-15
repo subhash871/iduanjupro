@@ -3,6 +3,8 @@ import XCTest
 
 final class SuperResolutionAndAcceleratorTests: XCTestCase {
     func testSuperResolutionPresetAndConfigRoundTrip() throws {
+        XCTAssertFalse(VideoSRConfig().debandEnabled)
+        XCTAssertFalse(VideoSRConfig().deblockEnabled)
         let encoder = JSONEncoder(), decoder = JSONDecoder()
         for preset in [VideoSRPreset.off, .fsr, .fsrcnnx, .anime4k] {
             XCTAssertEqual(try decoder.decode(VideoSRPreset.self, from: encoder.encode(preset)), preset)
@@ -70,22 +72,42 @@ final class SuperResolutionAndAcceleratorTests: XCTestCase {
                     isHDR: false, thermalState: .nominal
                 )
                 XCTAssertTrue(decision.active, "\(preset.title) at \(size)")
-                XCTAssertEqual(decision.effectivePreset, preset)
-                XCTAssertFalse(decision.throttled)
+                let reduced = ProcessInfo.processInfo.isLowPowerModeEnabled && preset != .fsr
+                XCTAssertEqual(decision.effectivePreset, reduced ? .fsr : preset)
+                XCTAssertEqual(decision.throttled, reduced)
             }
         }
     }
 
-    func testCriticalThermalStateFallsBackToFSR() {
+    func testFairThermalStateReducesHeavyPresetsAndSkipsRestoration() {
         for preset in [VideoSRPreset.fsrcnnx, .anime4k] {
-            let config = VideoSRConfig(preset: preset, smartAutoActivate: true)
+            let config = VideoSRConfig(preset: preset, debandEnabled: true, deblockEnabled: true)
+            let source = CGSize(width: 960, height: 540)
+            let output = CGSize(width: 1920, height: 1080)
             let decision = VideoSRShaderManager.shouldActivateSR(
-                config: config, sourceSize: CGSize(width: 960, height: 540),
-                drawableSize: CGSize(width: 1920, height: 1080), isHDR: false, thermalState: .critical
+                config: config, sourceSize: source, drawableSize: output, isHDR: false, thermalState: .fair
             )
             XCTAssertTrue(decision.active)
             XCTAssertTrue(decision.throttled)
             XCTAssertEqual(decision.effectivePreset, .fsr)
+            let urls = VideoSRShaderManager.shaderFileURLs(
+                for: config, sourceSize: source, drawableSize: output, isHDR: false, thermalState: .fair
+            )
+            XCTAssertEqual(urls.map(\.lastPathComponent), ["FSR_EASU_RCAS.glsl"])
+        }
+    }
+
+    func testSeriousAndCriticalThermalStatesBypassSR() {
+        for state in [ProcessInfo.ThermalState.serious, .critical] {
+            for preset in [VideoSRPreset.fsr, .fsrcnnx, .anime4k] {
+                let decision = VideoSRShaderManager.shouldActivateSR(
+                    config: VideoSRConfig(preset: preset), sourceSize: CGSize(width: 960, height: 540),
+                    drawableSize: CGSize(width: 1920, height: 1080), isHDR: false, thermalState: state
+                )
+                XCTAssertFalse(decision.active)
+                XCTAssertTrue(decision.throttled)
+                XCTAssertEqual(decision.effectivePreset, .off)
+            }
         }
     }
 
@@ -113,7 +135,8 @@ final class SuperResolutionAndAcceleratorTests: XCTestCase {
                 for: config, sourceSize: CGSize(width: 960, height: 540),
                 drawableSize: CGSize(width: 1920, height: 1080), isHDR: false, thermalState: .nominal
             )
-            XCTAssertEqual(urls.map(\.lastPathComponent), [filename], preset.title)
+            let expected = ProcessInfo.processInfo.isLowPowerModeEnabled ? "FSR_EASU_RCAS.glsl" : filename
+            XCTAssertEqual(urls.map(\.lastPathComponent), [expected], preset.title)
             for url in urls { _ = try shaderText(url) }
             XCTAssertEqual(VideoSRShaderManager.mpvShaderListValue(for: urls), urls.map(\.path).joined(separator: ":"))
         }
@@ -126,7 +149,7 @@ final class SuperResolutionAndAcceleratorTests: XCTestCase {
                 for: config, sourceSize: CGSize(width: 960, height: 540),
                 drawableSize: CGSize(width: 1920, height: 1080), isHDR: false, thermalState: .nominal
             )
-            XCTAssertEqual(urls.dropFirst().dropLast().map(\.lastPathComponent), ["Deband_Deblock.glsl", "FSR_EASU_RCAS.glsl"])
+            XCTAssertEqual(urls.dropFirst().dropLast().map(\.lastPathComponent), ["FSR_EASU_RCAS.glsl"])
             let texts = try urls.map(shaderText)
             let capture = try XCTUnwrap(texts.first)
             XCTAssertTrue(capture.contains("//!SAVE ORIG_FRAME"))
@@ -143,7 +166,7 @@ final class SuperResolutionAndAcceleratorTests: XCTestCase {
 
     private func shaderChain(position: Double, split: Bool = true, hdr: Bool = false) -> [URL] {
         VideoSRShaderManager.shaderFileURLs(
-            for: VideoSRConfig(preset: .fsr, splitCompareEnabled: split, splitPosition: position),
+            for: VideoSRConfig(preset: .fsr, debandEnabled: true, deblockEnabled: true, splitCompareEnabled: split, splitPosition: position),
             sourceSize: CGSize(width: 960, height: 540), drawableSize: CGSize(width: 1920, height: 1080),
             isHDR: hdr, thermalState: .nominal
         )
@@ -151,18 +174,24 @@ final class SuperResolutionAndAcceleratorTests: XCTestCase {
 
     func testGPUNextCombinesSplitPassesInOrderAndReusesQuantizedPaths() throws {
         let chain = shaderChain(position: 0.375)
-        XCTAssertEqual(chain.count, 4)
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        XCTAssertEqual(chain.count, lowPower ? 3 : 4)
         let path = VideoSRShaderManager.gpuNextShaderListValue(for: chain)
         let url = URL(fileURLWithPath: path)
         XCTAssertTrue(url.lastPathComponent.hasPrefix("Compare_Combined_"))
         let source = try shaderText(url)
         XCTAssertEqual(source, try chain.map(shaderText).joined(separator: "\n\n"))
         let capture = try XCTUnwrap(source.range(of: "//!SAVE ORIG_FRAME"))
-        let cleanup = try XCTUnwrap(source.range(of: "//!DESC STV | DCT"))
         let upscale = try XCTUnwrap(source.range(of: "//!DESC FSR 1.0 | EASU"))
         let compare = try XCTUnwrap(source.range(of: "//!BIND ORIG_FRAME"))
-        XCTAssertLessThan(capture.lowerBound, cleanup.lowerBound)
-        XCTAssertLessThan(cleanup.lowerBound, upscale.lowerBound)
+        XCTAssertLessThan(capture.lowerBound, upscale.lowerBound)
+        if lowPower {
+            XCTAssertFalse(source.contains("//!DESC STV | DCT"))
+        } else {
+            let cleanup = try XCTUnwrap(source.range(of: "//!DESC STV | DCT"))
+            XCTAssertLessThan(capture.lowerBound, cleanup.lowerBound)
+            XCTAssertLessThan(cleanup.lowerBound, upscale.lowerBound)
+        }
         XCTAssertLessThan(upscale.lowerBound, compare.lowerBound)
         XCTAssertFalse(source.contains("//!HOOK OUTPUT"))
         XCTAssertTrue(source.contains("#define SPLIT_POS 0.380000"))
@@ -178,7 +207,7 @@ final class SuperResolutionAndAcceleratorTests: XCTestCase {
 
     func testGPUNextPassesOrdinaryAndHDRChainsThrough() {
         let ordinary = shaderChain(position: 0.5, split: false)
-        XCTAssertEqual(ordinary.count, 2)
+        XCTAssertEqual(ordinary.count, ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 2)
         XCTAssertEqual(shaderChain(position: 0.5, hdr: true), ordinary)
         XCTAssertEqual(VideoSRShaderManager.gpuNextShaderListValue(for: ordinary), ordinary.map(\.path).joined(separator: ":"))
         XCTAssertEqual(VideoSRShaderManager.gpuNextShaderListValue(for: []), "")

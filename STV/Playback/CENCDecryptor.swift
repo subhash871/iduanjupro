@@ -148,6 +148,21 @@ enum CENCDecryptor {
         fileprivate let runs: [Run]  // sorted by start, non-overlapping
         fileprivate let patches: [(Int, [UInt8])]
 
+        /// Overflow-safe validation that every planned encrypted run and header patch lies within `fileLength`.
+        func validate(fileLength: UInt64) -> Bool {
+            for r in runs {
+                guard r.start >= 0, r.len >= 0 else { return false }
+                let start = UInt64(r.start), len = UInt64(r.len)
+                guard start <= fileLength, len <= fileLength - start else { return false }
+            }
+            for (pos, bytes) in patches {
+                guard pos >= 0 else { return false }
+                let start = UInt64(pos), len = UInt64(bytes.count)
+                guard start <= fileLength, len <= fileLength - start else { return false }
+            }
+            return true
+        }
+
         /// Decrypts `data` (which begins at file offset `at`) in place and applies the header patches.
         func apply(_ data: inout Data, at: Int) throws {
             let end = at + data.count

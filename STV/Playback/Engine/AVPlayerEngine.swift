@@ -20,8 +20,6 @@ import UIKit
     let player: AVPlayer = {
         let p = AVPlayer()
         p.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-        // Never start early into a stutter; keep filling the forward buffer while paused/stalled.
-        p.automaticallyWaitsToMinimizeStalling = true
         return p
     }()
     /// Live channels keep AVPlayer's default low-latency buffering; VOD buffers ahead (#110).
@@ -32,6 +30,8 @@ import UIKit
     private var readyObservation: NSKeyValueObservation?
     private var readyContinuation: CheckedContinuation<Void, Never>?
     private var endObserver: NSObjectProtocol?
+    private var powerObservers: [NSObjectProtocol] = []
+    private var usesDefaultBuffer = false
     private var mediaResetObserver: NSObjectProtocol?
     private weak var pipController: AVPictureInPictureController?
     private var isPiPActive = false
@@ -73,7 +73,31 @@ import UIKit
         }
     }
 
+    private var powerConstrained: Bool {
+        let process = ProcessInfo.processInfo
+        return process.isLowPowerModeEnabled || process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+    }
+
+    private func updateBuffer(_ item: AVPlayerItem) {
+        item.preferredForwardBufferDuration = usesDefaultBuffer ? 0 : (powerConstrained ? 6 : 12)
+    }
+
+    private func observePowerChanges() {
+        guard powerObservers.isEmpty else { return }
+        for name in [ProcessInfo.thermalStateDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+            let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let item = self.player.currentItem else { return }
+                    self.updateBuffer(item)
+                    self.applySuperResolution(self.activeSRConfig)
+                }
+            }
+            powerObservers.append(token)
+        }
+    }
+
     deinit {
+        for token in powerObservers { NotificationCenter.default.removeObserver(token) }
         srTask?.cancel()
         redrawTask?.cancel()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -92,14 +116,6 @@ import UIKit
         cancelReadyWait()
         player.currentItem?.cancelPendingSeeks()
         guard let item = PlaybackCoordinator.makeItem(src, stream: stream) else { throw URLError(.badURL) }
-        if case .file = src {
-            item.preferredForwardBufferDuration = 0
-        } else if prefersLowLatency {
-            item.preferredForwardBufferDuration = 0
-        } else {
-            // AVPlayer otherwise buffers only what it predicts it needs, which stalls on jittery CDNs.
-            item.preferredForwardBufferDuration = 18
-        }
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         let itemURL: URL? = {
             switch src {
@@ -111,11 +127,16 @@ import UIKit
         expectsVideo = detectedContainer != .audio
         isHLSItem = detectedContainer == .hls || stream?.kind == .hls || stream?.kind == .hlsAES || (itemURL?.path.lowercased().hasSuffix(".m3u8") == true)
         let resumeStart = start ?? 0
-        let isLocalFile: Bool = { if case .file = src { return true }; return false }()
-        // Only bypass buffering prediction when starting a network stream fresh at 0; local files and
-        // `start > 0` resumes prime `readyToPlay` first so audio and video timebases start locked together.
+        let isLocalFile = itemURL?.isFileURL == true
+        usesDefaultBuffer = isLocalFile || prefersLowLatency
+        observePowerChanges()
+        updateBuffer(item)
+        // Only true local file URLs can safely disable automatic stall waiting; loopback HTTP streams still
+        // depend on upstream network delivery and would stall into `.paused` on buffer exhaustion.
+        let instantLocalStart = resumeStart <= 0 && isLocalFile
+        player.automaticallyWaitsToMinimizeStalling = !instantLocalStart
         loadedStart = resumeStart
-        awaitingFirstPlay = !isLocalFile && resumeStart <= 0
+        awaitingFirstPlay = resumeStart <= 0
         player.volume = 1.0
         item.nowPlayingInfo = [MPMediaItemPropertyTitle: title]
         audioGroup = nil; legibleGroup = nil; audioTracks = []; subtitleTracks = []; selectedAudio = nil; selectedSubtitle = nil
@@ -151,9 +172,6 @@ import UIKit
             if item.status == .failed { throw item.error ?? URLError(.cannotOpenFile) }
             let tol = CMTime(seconds: 0.25, preferredTimescale: 600)
             _ = await item.seek(to: CMTime(seconds: resumeStart, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
-        } else if isLocalFile {
-            await waitForReady(item, gen: gen, timeout: 1.5)
-            guard generation == gen else { throw CancellationError() }
         }
         guard generation == gen else { throw CancellationError() }
         if item.status == .failed { throw item.error ?? URLError(.cannotOpenFile) }
@@ -247,6 +265,8 @@ import UIKit
     }
 
     func stop() {
+        for token in powerObservers { NotificationCenter.default.removeObserver(token) }
+        powerObservers.removeAll()
         seekingCount = 0
         resetSuperResolution()
         transport.acceptingRequests = false
@@ -349,19 +369,31 @@ import UIKit
 
     var superResolutionStats: VideoSRRuntimeStats { cachedSRStats }
 
-    private func resetSuperResolution() {
+    private func resetSuperResolution(stats: VideoSRRuntimeStats = VideoSRRuntimeStats()) {
         srTask?.cancel()
         srTask = nil
         redrawTask?.cancel()
         redrawTask = nil
         srParameters = nil
-        cachedSRStats = VideoSRRuntimeStats()
+        cachedSRStats = stats
     }
 
     func applySuperResolution(_ config: VideoSRConfig) {
         activeSRConfig = config
         guard let item = player.currentItem, item.status == .readyToPlay else { return }
         let source = srParameters == nil ? item.presentationSize : cachedSRStats.sourceResolution
+        if powerConstrained {
+            if srParameters != nil { item.videoComposition = nil }
+            var stats = VideoSRRuntimeStats()
+            if config.preset != .off, expectsVideo, !isHLSItem {
+                stats.sourceResolution = source
+                stats.thermalThrottled = true
+                stats.isActiveOnCurrentFrame = false
+                stats.supportsSplitCompare = false
+            }
+            resetSuperResolution(stats: stats)
+            return
+        }
         let scale = view.window?.screen.scale ?? UIScreen.main.scale
         let drawable = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
         let decision = VideoSRShaderManager.shouldActivateSR(
@@ -384,6 +416,7 @@ import UIKit
             }
             return
         }
+        if cachedSRStats.thermalThrottled { cachedSRStats = VideoSRRuntimeStats() }
         // The pending probe reads the latest config when it completes.
         guard srTask == nil else { return }
         srTask = Task { [weak self] in
@@ -396,6 +429,10 @@ import UIKit
             guard !Task.isCancelled, let self, self.player.currentItem === item else { return }
             self.srTask = nil
             guard hdrTracks?.isEmpty == true, item.status == .readyToPlay else { return }
+            if self.powerConstrained {
+                self.applySuperResolution(self.activeSRConfig)
+                return
+            }
             self.installComposition(on: item, source: source)
         }
     }

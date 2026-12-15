@@ -74,6 +74,8 @@ final class LocalHLSProxy: @unchecked Sendable {
     static let shared = LocalHLSProxy()
 
     private let queue = DispatchQueue(label: "stv.hlsproxy")
+    // Owned only on queue until a complete request is handed to handle().
+    private var pendingHeaders: [ObjectIdentifier: NWConnection] = [:]
     private let probeQueue = DispatchQueue(label: "stv.hlsproxy.probe")
     /// Serialises listener start / restart / health-check so concurrent callers never race and drop a bound port.
     private let startGate = NSLock()
@@ -88,8 +90,8 @@ final class LocalHLSProxy: @unchecked Sendable {
     private var routes: [String: Route] = [:]
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 20
-        c.httpMaximumConnectionsPerHost = 8
+        c.timeoutIntervalForRequest = 15
+        c.httpMaximumConnectionsPerHost = 6
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         c.waitsForConnectivity = false
         c.httpCookieStorage = .shared
@@ -97,8 +99,8 @@ final class LocalHLSProxy: @unchecked Sendable {
     }()
     private let directSession: URLSession = {
         let c = URLSessionConfiguration.ephemeral
-        c.timeoutIntervalForRequest = 20
-        c.httpMaximumConnectionsPerHost = 8
+        c.timeoutIntervalForRequest = 15
+        c.httpMaximumConnectionsPerHost = 6
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         c.waitsForConnectivity = false
         c.httpCookieStorage = nil
@@ -115,6 +117,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 15
         c.httpMaximumConnectionsPerHost = 6
+        c.waitsForConnectivity = false
         c.httpCookieStorage = .shared
         return URLSession(configuration: c)
     }()
@@ -122,6 +125,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 15
         c.httpMaximumConnectionsPerHost = 6
+        c.waitsForConnectivity = false
         c.httpCookieStorage = nil
         c.httpShouldSetCookies = false
         c.connectionProxyDictionary = [
@@ -541,7 +545,8 @@ final class LocalHLSProxy: @unchecked Sendable {
             flag.ok = ok
             answered.signal()
         }
-        c.stateUpdateHandler = { state in
+        c.stateUpdateHandler = { [weak c] state in
+            guard let c else { return }
             switch state {
             case .ready:
                 c.send(content: Data("GET /_health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".utf8), completion: .idempotent)
@@ -575,19 +580,30 @@ final class LocalHLSProxy: @unchecked Sendable {
     // MARK: Connection
 
     private func serve(_ c: NWConnection) {
+        let id = ObjectIdentifier(c)
+        pendingHeaders[id] = c
         c.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 15) { [weak self, weak c] in
+            guard let c, self?.pendingHeaders.removeValue(forKey: id) != nil else { return }
+            c.cancel()
+        }
         read(c, Data())
     }
 
     private func read(_ c: NWConnection, _ acc: Data) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, err in
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak c] data, _, done, err in
+            guard let c else { return }
             guard let self else { c.cancel(); return }
+            let id = ObjectIdentifier(c)
+            guard self.pendingHeaders[id] != nil else { return }
             var buf = acc
             if let data { buf.append(data) }
             if let end = buf.range(of: Data("\r\n\r\n".utf8)) {
+                self.pendingHeaders[id] = nil
                 let head = String(decoding: buf[..<end.lowerBound], as: UTF8.self)
                 Task { await self.handle(c, head) }
             } else if done || err != nil || buf.count > 65_536 {
+                self.pendingHeaders[id] = nil
                 c.cancel()
             } else {
                 self.read(c, buf)
@@ -741,7 +757,7 @@ final class LocalHLSProxy: @unchecked Sendable {
     /// Join a player request already in progress, or populate its route before playback.
     /// Follow just one variant of a master, leaving adaptive selection to the player.
     func warmPlaylistAndHeadSegments(proxiedURL: String, segmentCount: Int = 3) async {
-        guard let token = Self.token(of: proxiedURL), let local = URL(string: proxiedURL),
+        guard !Task.isCancelled, let token = Self.token(of: proxiedURL), let local = URL(string: proxiedURL),
               local.lastPathComponent == "p.m3u8", isLiveProxyURL(local),
               let upstream = Self.upstreamURL(of: proxiedURL), var url = URL(string: upstream),
               let rt = route(token), rt.guardedNet == nil, segmentCount > 0,
@@ -749,15 +765,18 @@ final class LocalHLSProxy: @unchecked Sendable {
         locked { routes[token]?.awaitingPlayhead = true }
         for _ in 0..<2 {
             guard !Task.isCancelled,
-                  let resource = try? await loadPlaylist(url, token: token, activePort: UInt16(boundPort)),
+                  let resource = try? await loadPlaylist(url, token: token, activePort: UInt16(boundPort), priority: .utility),
                   let info = resource.playlist else { return }
             if let variant = info.variant, info.units == nil { url = variant; continue }
-            await startPrefetch(info, token: token, playlistURL: url, count: segmentCount, playback: false)?.value
+            guard !Task.isCancelled else { return }
+            let process = ProcessInfo.processInfo
+            let count = process.isLowPowerModeEnabled || process.thermalState != .nominal ? 1 : segmentCount
+            await startPrefetch(info, token: token, playlistURL: url, count: count, playback: false)?.value
             return
         }
     }
 
-    private func loadPlaylist(_ url: URL, token: String, activePort: UInt16) async throws -> Resource {
+    private func loadPlaylist(_ url: URL, token: String, activePort: UInt16, priority: TaskPriority? = nil) async throws -> Resource {
         let key = "playlist:" + String(activePort) + ":" + url.absoluteString
         let task: Task<Resource, Error> = try locked {
             guard let rt = routes[token] else { throw URLError(.cancelled) }
@@ -765,7 +784,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 return Task { hit }
             }
             if let existing = rt.playlists[key] { return existing }
-            let work = Task<Resource, Error> {
+            let work = Task<Resource, Error>(priority: priority) {
                 defer { self.locked { self.routes[token]?.playlists[key] = nil } }
                 try Task.checkCancellation()
                 guard url.scheme == "http" || url.scheme == "https" else { throw URLError(.unsupportedURL) }
@@ -839,7 +858,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             let key = bulk ? "bulk:" + address : address
             if let running = rt.headTasks[key] { return running }
             guard rt.headTasks.count < 4 else { return nil }
-            let work = Task(priority: .userInitiated) {
+            let work = Task(priority: playback ? .userInitiated : .utility) {
                 defer { self.locked { self.routes[token]?.headTasks[key] = nil } }
                 if bulk { await rt.headTasks[address]?.value }
                 guard !Task.isCancelled else { return }

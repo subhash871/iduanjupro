@@ -322,7 +322,7 @@ private let previewSamples: [DanmakuPreviewSample] = [
 ]
 
 /// Scrolling bullet-comment layer synced to playback time, with live preview & area guide when `previewActive` is true.
-/// Backed by a native `CADisplayLink` (ProMotion 60/120Hz) + pooled `CALayer` + pre-rasterized `CGImage` sprite cache
+/// Backed by a native `CADisplayLink` (adaptive 30/60 fps) + pooled `CALayer` + pre-rasterized `CGImage` sprite cache
 /// so active scrolling does zero SwiftUI diffing and zero per-frame CoreText shaping.
 struct DanmakuOverlay: View {
     let co: PlaybackCoordinator
@@ -608,7 +608,7 @@ private struct DanmakuStageRepresentable: UIViewRepresentable {
 
 /// High-FPS CoreAnimation danmaku stage.
 /// Renders each comment string ONCE into a `@scale` CGImage sprite (text + crisp dark shadow + optional ×N badge)
-/// and animates pooled CALayers on the CoreAnimation render server at 60/120Hz ProMotion.
+/// and animates pooled CALayers on the CoreAnimation render server at up to 60 fps.
 @MainActor
 private final class DanmakuStageView: UIView {
     private struct SpriteKey: Hashable {
@@ -713,6 +713,11 @@ private final class DanmakuStageView: UIView {
                 self?.syncDisplayLinkState()
             }
         })
+        for name in [ProcessInfo.thermalStateDidChangeNotification, .NSProcessInfoPowerStateDidChange] {
+            observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.updateFrameRate() }
+            })
+        }
         observers.append(nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.clearSpriteCache()
@@ -814,16 +819,25 @@ private final class DanmakuStageView: UIView {
     private func ensureDisplayLink() {
         guard displayLink == nil, window != nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(handleDisplayLink(_:)))
-        if #available(iOS 15.0, *) {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-        }
-        link.add(to: .main, forMode: .common)
         displayLink = link
+        updateFrameRate()
+        link.add(to: .main, forMode: .common)
+    }
+
+    private func updateFrameRate() {
+        guard let link = displayLink else { return }
+        let process = ProcessInfo.processInfo
+        let constrained = process.isLowPowerModeEnabled || process.thermalState != .nominal
+        if #available(iOS 15.0, *) {
+            link.preferredFrameRateRange = constrained
+                ? CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+                : CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        }
     }
 
     private func syncDisplayLinkState() {
         guard let link = displayLink else { return }
-        let shouldRun = window != nil && appActive && (previewActive || (!paused && !placed.isEmpty))
+        let shouldRun = window != nil && appActive && !paused && (previewActive || !placed.isEmpty)
         let nextPaused = !shouldRun
         if link.isPaused != nextPaused {
             link.isPaused = nextPaused

@@ -137,9 +137,10 @@ struct PlayerProgressBar: View {
             .contentShape(Rectangle())
             .overlay(alignment: .topLeading) {
                 if let f = drag, duration > 0 {
+                    let pad = min(86, w / 2)
                     bubble(f * duration, duration, delta: (f - dragStart) * duration)
                         .fixedSize()
-                        .position(x: min(max(w * f, 86), w - 86), y: thumbAvailable ? -84 : -28)
+                        .position(x: min(max(w * f, pad), w - pad), y: thumbAvailable ? -84 : -28)
                         .allowsHitTesting(false)
                         .accessibilityIdentifier("player.progress.bubble")
                 }
@@ -345,13 +346,31 @@ struct PlayerClockValue: ViewModifier {
     }
 }
 
+private struct SpeedPulseChevrons: View {
+    @State private var pulse = false
+
+    var body: some View {
+        HStack(spacing: -2) {
+            Image(systemName: "play.fill").opacity(pulse ? 0.35 : 1)
+            Image(systemName: "play.fill").opacity(pulse ? 1 : 0.45)
+        }
+        .font(.system(size: 9, weight: .bold))
+        .foregroundStyle(.white)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { pulse = true }
+        }
+        .onDisappear { pulse = false }
+    }
+}
+
 /// Ultra-compact top-edge speed pill while long-pressing (never blocks the center video frame).
 struct PlayerSpeedHUD: View {
     var rate: Double
     var pendingLock: Bool
     var pendingCancel: Bool
     var hasLockedRate: Bool
-    @State private var pulse = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     private var statusTag: String {
         if pendingCancel { return "松手恢复 1×" }
@@ -374,13 +393,15 @@ struct PlayerSpeedHUD: View {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(tint)
-            } else {
+            } else if reduceMotion || lowPower {
                 HStack(spacing: -2) {
-                    Image(systemName: "play.fill").opacity(pulse ? 0.35 : 1)
-                    Image(systemName: "play.fill").opacity(pulse ? 1 : 0.45)
+                    Image(systemName: "play.fill").opacity(1)
+                    Image(systemName: "play.fill").opacity(0.6)
                 }
                 .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(.white)
+            } else {
+                SpeedPulseChevrons()
             }
 
             Text(SpeedPopover.shortLabel(rate))
@@ -399,10 +420,10 @@ struct PlayerSpeedHUD: View {
         .frame(height: 34)
         .liquidGlassCapsule(tone: .clear, onMedia: true)
         .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-        .onAppear {
-            withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { pulse = true }
+        .onAppear { lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
-        .onDisappear { pulse = false }
     }
 }
 

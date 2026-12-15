@@ -117,6 +117,11 @@ struct PlayerScreen: View {
         return CGRect(origin: .zero, size: full)
     }
 
+    private static func clamp(_ value: CGFloat, min lo: CGFloat, max hi: CGFloat) -> CGFloat {
+        guard lo <= hi else { return (lo + hi) * 0.5 }
+        return Swift.min(Swift.max(value, lo), hi)
+    }
+
     private func videoRect(_ area: CGRect) -> CGRect {
         if fillScreen { return area }
         let a = aspect
@@ -131,6 +136,15 @@ struct PlayerScreen: View {
             let ins = outer.safeAreaInsets
             GeometryReader { geo in
                 let full = geo.size
+                let isLandscape = landscape || (full.width > full.height * 1.08)
+                let safeLead = max(ins.leading + 10, 16)
+                let safeTrail = max(ins.trailing + 10, 16)
+                let safeTop = max(ins.top + 8, 12)
+                let safeBottom = max(ins.bottom + 8, 12)
+                let clampMinX = safeLead + 24
+                let clampMaxX = max(clampMinX, full.width - safeTrail - 24)
+                let clampMinY = safeTop + 20
+                let clampMaxY = max(clampMinY, full.height - safeBottom - 20)
                 let area = videoArea(full)
                 let rect = videoRect(area)
                 ZStack(alignment: .topLeading) {
@@ -166,7 +180,7 @@ struct PlayerScreen: View {
                     }
                     Group {
                         if co.current != nil {
-                            episodeFeed(full)
+                            episodeFeed(full, isLandscape: isLandscape)
                         } else if let loadError {
                             ErrorStateView(error: loadError) { Task { await load() } }
                         } else {
@@ -177,17 +191,17 @@ struct PlayerScreen: View {
                     .frame(width: full.width, height: full.height)
                     let inPiP = co.pipActive && !co.restoringPiP
                     if !inPiP {
-                        PlayerSubtitleOverlay(telemetry: co.telemetry, landscape: landscape, bottom: (landscape ? 70 : 200) + ins.bottom)
+                        PlayerSubtitleOverlay(telemetry: co.telemetry, landscape: isLandscape, bottom: (isLandscape ? 70 : 200) + ins.bottom)
                             .frame(width: full.width, height: full.height)
                     }
                     let previewDanmaku = panel == .danmaku
                     if danmakuAvailable, !inPiP,
                        (previewDanmaku || (danmaku.enabled && co.current != nil && co.readyIndex == co.current)) {
-                        danmakuLayer(co.current ?? 0, full: full, ins: ins, previewActive: previewDanmaku)
+                        danmakuLayer(co.current ?? 0, full: full, ins: ins, isLandscape: isLandscape, previewActive: previewDanmaku)
                     }
                     // Expanded controls alone need contrast scrims. Compact always-on chrome is transparent.
                     if !inPiP, controlsVisible && !locked && !previewDanmaku {
-                        gradients(full)
+                        gradients(full, isLandscape: isLandscape)
                     }
                     if !inPiP && !locked && co.srConfig.preset != .off && co.srConfig.splitCompareEnabled && co.srStats.supportsSplitCompare {
                         let activePresetLabel = co.srStats.activePreset != .off
@@ -197,7 +211,7 @@ struct PlayerScreen: View {
                             splitPosition: co.srConfig.splitPosition,
                             presetLabel: activePresetLabel,
                             statsSummary: co.srStats.statusSummary,
-                            topInset: landscape ? 16 : ins.top,
+                            topInset: isLandscape ? max(ins.top, 16) : ins.top,
                             onDragPosition: { co.setSplitComparePosition($0) },
                             onClose: {
                                 var next = co.srConfig
@@ -243,38 +257,44 @@ struct PlayerScreen: View {
                         if locked {
                             if controlsVisible { lockOnly(full, ins: ins).transition(.opacity) }
                         } else if co.isLive, controlsVisible, !centerSuppressed, co.current != nil, co.readyIndex == co.current, !scrubbing, panel == nil {
-                            PlayerCenterControls(co: co, onInteract: flashChrome, spacing: landscape ? 72 : 44)
-                                .position(x: landscape ? full.width / 2 : rect.midX, y: landscape ? full.height / 2 : rect.midY)
+                            PlayerCenterControls(co: co, onInteract: flashChrome, spacing: isLandscape ? 72 : 44)
+                                .position(x: isLandscape ? full.width / 2 : rect.midX, y: isLandscape ? full.height / 2 : rect.midY)
                                 .transition(.opacity)
                         }
                         // Full controls appear only when HUD chrome is shown; immersive playback stays clean.
                         if !previewDanmaku {
-                            controls(full, ins: ins, chrome: controlsVisible && !locked, interactive: !locked && !speedMode)
+                            controls(full, ins: ins, isLandscape: isLandscape, chrome: controlsVisible && !locked, interactive: !locked && !speedMode)
                         }
                     }
                     if let p = panel, !locked {
-                        popover(p, full: full, ins: ins)
+                        popover(p, full: full, ins: ins, isLandscape: isLandscape)
                     }
                     if let run = seekRun {
+                        let seekX = Self.clamp(run.total > 0 ? full.width * 0.75 : full.width * 0.25, min: clampMinX, max: clampMaxX)
+                        let seekY = Self.clamp(isLandscape ? full.height / 2 - 70 : rect.midY - 70, min: clampMinY, max: clampMaxY)
                         Label("\(run.total > 0 ? "+" : "−")\(abs(run.total)) 秒", systemImage: run.total > 0 ? "forward.fill" : "backward.fill")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                             .padding(.horizontal, 16).padding(.vertical, 10)
                             .liquidGlassCapsule(tone: .clear, onMedia: true)
-                            .position(x: run.total > 0 ? full.width * 0.75 : full.width * 0.25, y: landscape ? full.height / 2 - 70 : rect.midY - 70)
+                            .position(x: seekX, y: seekY)
                             .transition(.opacity).allowsHitTesting(false)
                             .accessibilityIdentifier("player.seekRun")
                     }
                     if let osd {
+                        let osdX = Self.clamp(full.width / 2, min: clampMinX, max: clampMaxX)
+                        let osdY = Self.clamp(isLandscape ? full.height / 2 : rect.midY - 70, min: clampMinY, max: clampMaxY)
                         Text(osd).font(.subheadline.weight(.semibold)).foregroundStyle(.white).multilineTextAlignment(.center)
                             .padding(.horizontal, 16).padding(.vertical, 10)
                             .liquidGlass(corner: 20, tone: .panel, onMedia: true)
-                            .padding(.horizontal, 24)
-                            .position(x: full.width / 2, y: landscape ? full.height / 2 : rect.midY - 70)
+                            .frame(maxWidth: max(120, full.width - safeLead - safeTrail - 16))
+                            .position(x: osdX, y: osdY)
                             .transition(.opacity).allowsHitTesting(false).accessibilityIdentifier("player.osd")
                     }
                     if let h = adjuster.hud, !speedMode {
+                        let hudX = Self.clamp(full.width / 2, min: clampMinX, max: clampMaxX)
+                        let hudY = Self.clamp((isLandscape ? safeTop + 12 : ins.top + 10) + 18, min: clampMinY, max: clampMaxY)
                         PlayerAdjustHUD(side: h.side, value: h.value)
-                            .position(x: full.width / 2, y: (landscape ? 24 : ins.top + 10) + 18)
+                            .position(x: hudX, y: hudY)
                             .transition(.opacity).allowsHitTesting(false)
                     }
                     HiddenVolumeView(adjuster: adjuster)
@@ -282,18 +302,22 @@ struct PlayerScreen: View {
                         .offset(x: -3000, y: -3000)
                         .allowsHitTesting(false)
                     if speedMode {
+                        let speedX = Self.clamp(full.width / 2, min: clampMinX, max: clampMaxX)
+                        let speedY = Self.clamp((isLandscape ? safeTop + 8 : ins.top + 10) + 18, min: clampMinY, max: clampMaxY)
                         PlayerSpeedHUD(rate: previewRate, pendingLock: pendingLock, pendingCancel: pendingCancel,
                                        hasLockedRate: co.lockedRate != nil)
-                            .position(x: full.width / 2, y: (landscape ? 20 : ins.top + 10) + 18)
+                            .position(x: speedX, y: speedY)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                             .allowsHitTesting(false)
                     }
                     if canShowPadSplit && !padDrawerOpen && controlsVisible {
+                        let expandX = Self.clamp(full.width - safeTrail - 58, min: clampMinX, max: clampMaxX)
+                        let expandY = Self.clamp(safeTop + 24, min: clampMinY, max: clampMaxY)
                         Button { withAnimation(.compatSnappy) { padDrawerOpen = true } } label: {
                             PlayerGlassPill(title: "展开选集", symbol: "sidebar.trailing")
                         }
                         .buttonStyle(PressScale())
-                        .position(x: full.width - 58 - ins.trailing, y: ins.top + 32)
+                        .position(x: expandX, y: expandY)
                     }
                 }
                 .frame(width: full.width, height: full.height)
@@ -461,14 +485,14 @@ struct PlayerScreen: View {
 
     // MARK: Layers
 
-    private func gradients(_ full: CGSize) -> some View {
+    private func gradients(_ full: CGSize, isLandscape: Bool) -> some View {
         VStack(spacing: 0) {
-            LinearGradient(stops: [.init(color: .black.opacity(landscape ? 0.62 : 0.45), location: 0), .init(color: .black.opacity(landscape ? 0.30 : 0.16), location: 0.5), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
-                .frame(height: landscape ? 104 : 110)
+            LinearGradient(stops: [.init(color: .black.opacity(isLandscape ? 0.62 : 0.45), location: 0), .init(color: .black.opacity(isLandscape ? 0.30 : 0.16), location: 0.5), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
+                .frame(height: isLandscape ? 104 : 110)
             Spacer(minLength: 0)
-            LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black.opacity(landscape ? 0.34 : 0.16), location: 0.5),
-                                   .init(color: .black.opacity(landscape ? 0.62 : 0.45), location: 1)], startPoint: .top, endPoint: .bottom)
-                .frame(height: landscape ? 128 : 150)
+            LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black.opacity(isLandscape ? 0.34 : 0.16), location: 0.5),
+                                   .init(color: .black.opacity(isLandscape ? 0.62 : 0.45), location: 1)], startPoint: .top, endPoint: .bottom)
+                .frame(height: isLandscape ? 128 : 150)
         }
         .frame(width: full.width, height: full.height)
         .allowsHitTesting(false)
@@ -476,14 +500,14 @@ struct PlayerScreen: View {
 
     /// Danmaku is laid out on the SCREEN (not the letterboxed video): full width, lanes from just under the
     /// top bar / cutout, `DanmakuRegion` decides how many fit above the bottom controls & subtitle guard.
-    private func danmakuLayer(_ i: Int, full: CGSize, ins: EdgeInsets, previewActive: Bool = false) -> some View {
+    private func danmakuLayer(_ i: Int, full: CGSize, ins: EdgeInsets, isLandscape: Bool, previewActive: Bool = false) -> some View {
         let topSafe = max(stableSafeTop, ins.top)
         let effectiveArea = canShowPadSplit ? min(danmaku.area.fraction, 0.22) : danmaku.area.fraction
         let r = DanmakuRegion.compute(
             screen: full,
             safeTop: topSafe,
             safeBottom: ins.bottom,
-            landscape: landscape,
+            landscape: isLandscape,
             showTech: showTech,
             area: effectiveArea,
             laneHeight: DanmakuOverlay.laneHeight(danmaku),
@@ -505,7 +529,7 @@ struct PlayerScreen: View {
             source: co.danmakuURL[i],
             pluginID: series.source.pluginID,
             pluginContext: ctx,
-            landscape: landscape,
+            landscape: isLandscape,
             laneTop: r.top,
             laneCount: r.rows,
             previewActive: previewActive,
@@ -528,7 +552,7 @@ struct PlayerScreen: View {
     // MARK: Episode feed
 
     @ViewBuilder
-    private func episodeFeed(_ full: CGSize) -> some View {
+    private func episodeFeed(_ full: CGSize, isLandscape: Bool) -> some View {
         let isScrollDisabled = locked || speedMode || scrubbing || co.pipActive || panel != nil || adjuster.hud != nil
         if #available(iOS 18.0, *) {
             EpisodeFeed18(
@@ -541,7 +565,7 @@ struct PlayerScreen: View {
                 onSelect: { co.select($0) },
                 onSettledCheck: { releaseHeldIfSettled() }
             ) { i in
-                stage(i)
+                stage(i, isLandscape: isLandscape)
             }
             .compatOnChange(of: co.readyIndex) { releaseHeldIfSettled() }
         } else {
@@ -549,7 +573,7 @@ struct PlayerScreen: View {
                 let pageH = max(1, geo.size.height)
                 ZStack {
                     if let cur = co.current, co.episodes.indices.contains(cur) {
-                        stage(cur)
+                        stage(cur, isLandscape: isLandscape)
                             .frame(width: geo.size.width, height: pageH)
                     }
                 }
@@ -558,7 +582,7 @@ struct PlayerScreen: View {
                     DragGesture(minimumDistance: 24)
                         .onChanged { val in
                             guard !isScrollDisabled,
-                                  PlayerAdjuster.zone(x: val.startLocation.x, width: geo.size.width, landscape: landscape, edge: edgeBackWidth) == nil,
+                                  PlayerAdjuster.zone(x: val.startLocation.x, width: geo.size.width, landscape: isLandscape, edge: edgeBackWidth) == nil,
                                   abs(val.translation.height) > abs(val.translation.width) else { return }
                             feedSettled = false
                             feed.y = CGFloat(co.current ?? 0) * pageH - val.translation.height
@@ -690,7 +714,7 @@ struct PlayerScreen: View {
         return false
     }
 
-    private func stage(_ i: Int) -> some View {
+    private func stage(_ i: Int, isLandscape: Bool) -> some View {
         ZStack {
             if revealedIndex != i {
                 if let frame = co.firstFrames[i], co.errors[i] == nil {
@@ -721,7 +745,7 @@ struct PlayerScreen: View {
                 onSpeedBegan: enterSpeedMode,
                 onSpeedChanged: handleSpeedTranslation,
                 onSpeedEnded: endSpeedMode,
-                landscape: landscape,
+                landscape: isLandscape,
                 onAdjustBegan: { adjuster.begin($0) },
                 onAdjustChanged: { adjuster.change($0, fraction: $1) },
                 onAdjustEnded: { adjuster.end() },
@@ -762,9 +786,9 @@ struct PlayerScreen: View {
 
     /// `chrome`: auto-hiding controls (top bar, meta row, timeline, icon row) are shown.
     /// `interactive`: the expanded scrubber accepts scrubbing when chrome is visible and unlocked.
-    @ViewBuilder private func controls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {
+    @ViewBuilder private func controls(_ full: CGSize, ins: EdgeInsets, isLandscape: Bool, chrome: Bool, interactive: Bool) -> some View {
         ZStack(alignment: .topLeading) {
-            if landscape { landscapeControls(full, ins: ins, chrome: chrome, interactive: interactive) }
+            if isLandscape { landscapeControls(full, ins: ins, chrome: chrome, interactive: interactive) }
             else { portraitControls(full, ins: ins, chrome: chrome, interactive: interactive) }
         }
     }
@@ -956,60 +980,91 @@ struct PlayerScreen: View {
         }
     }
 
-    /// Title + episode sit beside 返回; tech line, 连播 switch, lock and exit on the right; full-width progress row, then
-    /// 跳过片头 on the left and the labelled glass chips on the right. Hidden completely in immersive playback.
+    /// Title + episode sit beside 返回; compact 连播 switch, lock, more and exit on the right; tech strip below top bar;
+    /// full-width progress row, then play/pause + 跳过片头 on the left and overflow-proof action chips on the right.
     private func landscapeControls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {
-        let leadSide = layoutMetrics.isTabletCanvas ? max(ins.leading + 12, 24) : (max(ins.leading, ins.trailing, 64) + 2)
-        let trailSide = layoutMetrics.isTabletCanvas ? max(ins.trailing + 12, 24) : (max(ins.leading, ins.trailing, 64) + 2)
+        let leadSide = max(ins.leading + 10, 18)
+        let trailSide = max(ins.trailing + 10, 18)
         return VStack(spacing: 0) {
-            LiquidGlassGroup(spacing: 10) {
-                HStack(spacing: 10) {
-                    PlayerIconButton(symbol: "chevron.left", label: "返回") { exitPlayer() }
-                        .opacity(dim).modifier(ChromeFade(on: chrome))
-                    if let i = co.current, co.episodes.indices.contains(i) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(mainTitle(i))
-                                .font(.system(size: 16, weight: .bold)).lineLimit(1)
-                                .accessibilityIdentifier("player.title")
+            VStack(alignment: .leading, spacing: 0) {
+                LiquidGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        PlayerIconButton(symbol: "chevron.left", label: "返回") { exitPlayer() }
+                            .fixedSize()
+                            .layoutPriority(2)
+                            .opacity(dim).modifier(ChromeFade(on: chrome))
+                        if let i = co.current, co.episodes.indices.contains(i) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(mainTitle(i))
+                                    .font(.system(size: 16, weight: .bold))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .accessibilityIdentifier("player.title")
+                                    .accessibilityValue("第\(co.episodes[i].ep)集")
+                                Group {
+                                    if co.isLive {
+                                        PlayerProgramLine(series: series, channel: co.episodes[i])
+                                            .truncationMode(.tail)
+                                    } else {
+                                        Text(landSubline(i))
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white.opacity(0.7))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                }
+                                .accessibilityIdentifier("player.episodeInfo")
                                 .accessibilityValue("第\(co.episodes[i].ep)集")
-                            Group {
-                                if co.isLive { PlayerProgramLine(series: series, channel: co.episodes[i]) }
-                                else { Text(landSubline(i)).font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)).lineLimit(1) }
                             }
-                            .accessibilityIdentifier("player.episodeInfo")
-                            .accessibilityValue("第\(co.episodes[i].ep)集")
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            .shadow(color: .black.opacity(chrome ? 0 : 0.7), radius: 3)
+                            .opacity(scrubbing ? 0.28 : 1)
+                            .padding(.leading, 2)
+                        } else {
+                            Spacer(minLength: 0)
                         }
-                        .shadow(color: .black.opacity(chrome ? 0 : 0.7), radius: 3)
-                        .opacity(scrubbing ? 0.28 : 1)
-                        .padding(.leading, 4)
-                        .layoutPriority(1)
-                    }
-                    Spacer(minLength: 12)
-                    Group {
-                        if showTech { PlayerTechStrip(telemetry: co.telemetry, landscape: true).padding(.trailing, 4) }
-                        if !co.isLive {
-                            PlayerChip(action: PlayerAction(id: "player.autoNext", a11y: co.autoNext ? "关闭连播" : "开启连播", symbol: "repeat",
-                                                            title: "连播", value: co.autoNext ? "开" : "关", accent: co.autoNext) {
-                                co.autoNext.toggle(); showOSD(co.autoNext ? "连播：开" : "连播：关"); flashChrome()
-                            })
-                        }
-                        PlayerIconCluster {
-                            if co.channelList, suppliedDetail == nil { favoriteIcon }
-                            PlayerClusterIcon(symbol: "lock.open", label: "锁屏") { locked = true; panel = nil; flashChrome() }
-                                .accessibilityIdentifier("player.lock")
-                            PlayerClusterIcon(symbol: "ellipsis", label: "更多", tint: panel == .more ? STVTheme.accent : .white) { toggle(.more) }
-                                .accessibilityIdentifier("player.more")
-                            if !layoutMetrics.isTabletCanvas {
-                                PlayerClusterIcon(symbol: "arrow.down.right.and.arrow.up.left", label: "退出横屏") { OrientationGate.exitLandscape(reunlockAfter: !isPortraitVideo); flashChrome() }
-                                    .accessibilityIdentifier("player.exitFullscreen")
+                        Group {
+                            if !co.isLive && full.width >= 600 {
+                                PlayerChip(action: PlayerAction(id: "player.autoNext", a11y: co.autoNext ? "关闭连播" : "开启连播", symbol: "repeat",
+                                                                title: "连播", value: co.autoNext ? "开" : "关", accent: co.autoNext) {
+                                    co.autoNext.toggle(); showOSD(co.autoNext ? "连播：开" : "连播：关"); flashChrome()
+                                }, compact: true)
+                                .fixedSize()
+                                .layoutPriority(1)
                             }
+                            PlayerIconCluster {
+                                if co.channelList, suppliedDetail == nil { favoriteIcon }
+                                PlayerClusterIcon(symbol: "lock.open", label: "锁屏") { locked = true; panel = nil; flashChrome() }
+                                    .accessibilityIdentifier("player.lock")
+                                PlayerClusterIcon(symbol: "ellipsis", label: "更多", tint: panel == .more ? STVTheme.accent : .white) { toggle(.more) }
+                                    .accessibilityIdentifier("player.more")
+                                if !layoutMetrics.isTabletCanvas {
+                                    PlayerClusterIcon(symbol: "arrow.down.right.and.arrow.up.left", label: "退出横屏") { OrientationGate.exitLandscape(reunlockAfter: !isPortraitVideo); flashChrome() }
+                                        .accessibilityIdentifier("player.exitFullscreen")
+                                }
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(2)
                         }
+                        .opacity(dim).modifier(ChromeFade(on: chrome))
                     }
+                    .frame(maxWidth: .infinity)
+                }
+                .frame(height: 44)
+                .padding(.leading, leadSide).padding(.trailing, trailSide).padding(.top, max(ins.top, 16))
+                if showTech {
+                    HStack(spacing: 0) {
+                        PlayerTechStrip(telemetry: co.telemetry, landscape: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, leadSide + 52)
+                    .padding(.trailing, trailSide)
+                    .padding(.top, 4)
                     .opacity(dim).modifier(ChromeFade(on: chrome))
                 }
             }
-            .frame(height: 44)
-            .padding(.leading, leadSide).padding(.trailing, trailSide).padding(.top, max(ins.top, 16))
+            .frame(width: full.width, alignment: .leading)
+            .clipped()
             Spacer(minLength: 0)
             if let i = co.current, co.episodes.indices.contains(i) {
                 VStack(spacing: 12) {
@@ -1019,7 +1074,7 @@ struct PlayerScreen: View {
                             .shadow(color: .black.opacity(chrome ? 0 : 0.6), radius: 2)
                             .allowsHitTesting(interactive && co.readyIndex == i)
                     }
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Button { co.togglePause(); flashChrome() } label: {
                             Image(systemName: co.paused ? "play.fill" : "pause.fill")
                                 .font(.system(size: 15, weight: .semibold))
@@ -1031,22 +1086,36 @@ struct PlayerScreen: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(PressScale())
+                        .fixedSize()
+                        .layoutPriority(2)
                         .accessibilityLabel(co.paused ? "播放" : "暂停")
                         .accessibilityIdentifier("player.playPause")
-                        if co.channelList { PlayerLiveBadge(replay: co.replay != nil).layoutPriority(1) }
-                        else { skipIntroButton.layoutPriority(1) }
+                        if co.channelList {
+                            PlayerLiveBadge(replay: co.replay != nil)
+                                .fixedSize()
+                                .layoutPriority(2)
+                        } else {
+                            skipIntroButton
+                                .fixedSize()
+                                .layoutPriority(2)
+                        }
                         PlayerActionChips(actions: actions(i))
-                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
+                            .clipped()
                     }
+                    .frame(maxWidth: .infinity)
+                    .clipped()
                     .opacity(dim).modifier(ChromeFade(on: chrome))
                 }
                 .padding(.leading, leadSide)
                 .padding(.trailing, trailSide)
                 .padding(.bottom, max(ins.bottom, 8) + 4)
+                .frame(width: full.width)
             }
         }
         .foregroundStyle(.white)
         .frame(width: full.width, height: full.height)
+        .clipped()
         .modifier(ChromeFade(on: chrome))
     }
 
@@ -1064,9 +1133,15 @@ struct PlayerScreen: View {
     private var lineName: String { co.lines.indices.contains(co.lineIndex) && co.lines.count > 1 ? co.lines[co.lineIndex].name : "" }
 
     private func lockOnly(_ full: CGSize, ins: EdgeInsets) -> some View {
-        PlayerIconButton(symbol: "lock.fill", label: "解锁") { locked = false; flashChrome() }
+        let safeLead = max(ins.leading + 10, 16)
+        let safeTrail = max(ins.trailing + 10, 16)
+        let safeTop = max(ins.top + 8, 12)
+        let safeBottom = max(ins.bottom + 8, 12)
+        let lockX = Self.clamp(safeLead + 28, min: safeLead + 24, max: max(safeLead + 24, full.width - safeTrail - 24))
+        let lockY = Self.clamp(full.height / 2, min: safeTop + 20, max: max(safeTop + 20, full.height - safeBottom - 20))
+        return PlayerIconButton(symbol: "lock.fill", label: "解锁") { locked = false; flashChrome() }
             .accessibilityIdentifier("player.unlock")
-            .position(x: max(ins.leading, 16) + 44, y: full.height / 2)
+            .position(x: lockX, y: lockY)
     }
 
     private var moreSettingsContent: some View {
@@ -1282,7 +1357,9 @@ struct PlayerScreen: View {
     // MARK: Popovers
 
     /// Panels that scroll fill the height they are given; the others hug their content.
-    private func scrolls(_ p: PlayerPanel) -> Bool { p == .episodes || p == .danmaku || p == .superRes || p == .more || p == .guide }
+    private func scrolls(_ p: PlayerPanel) -> Bool {
+        p == .episodes || p == .danmaku || p == .superRes || p == .more || p == .guide || p == .audio || p == .subtitles
+    }
 
     /// Dedicated swipe-down handle for scrollable popovers so scrolling never fights panel dismissal.
     private var panelGrabber: some View {
@@ -1306,36 +1383,42 @@ struct PlayerScreen: View {
         .accessibilityHidden(true)
     }
 
-    @ViewBuilder private func popover(_ p: PlayerPanel, full: CGSize, ins: EdgeInsets) -> some View {
+    @ViewBuilder private func popover(_ p: PlayerPanel, full: CGSize, ins: EdgeInsets, isLandscape: Bool) -> some View {
         let tall = co.channelList && (p == .episodes || p == .guide)
-        let width: CGFloat = {
+        let safeLead = max(ins.leading + 10, 16)
+        let safeTrail = max(ins.trailing + 10, 16)
+        let safeTop = max(ins.top + 8, 12)
+        let safeBottom = max(ins.bottom + 8, 12)
+        let desiredWidth: CGFloat = {
             switch p {
-            case .episodes, .guide: return landscape ? (tall ? 340 : 380) : full.width - 24
-            case .danmaku, .more: return landscape ? 356 : min(500, full.width - 24)
-            case .superRes: return landscape ? 360 : min(500, full.width - 24)
-            case .rates: return landscape ? 340 : full.width - 24
-            default: return landscape ? 290 : full.width - 24
+            case .episodes, .guide: return isLandscape ? (tall ? 340 : 380) : full.width - 24
+            case .danmaku, .more: return isLandscape ? 356 : min(500, full.width - 24)
+            case .superRes: return isLandscape ? 360 : min(500, full.width - 24)
+            case .rates: return isLandscape ? 340 : full.width - 24
+            default: return isLandscape ? 290 : full.width - 24
             }
         }()
-        let maxH: CGFloat = {
-            if tall { return landscape ? full.height - 28 : full.height * 0.62 }
-            if p == .danmaku { return landscape ? full.height * 0.86 : full.height * 0.48 }
-            if p == .superRes { return landscape ? full.height * 0.86 : min(540, full.height * 0.72) }
-            if p == .more { return landscape ? full.height * 0.84 : min(520, full.height * 0.72) }
-            return landscape ? (p == .episodes ? min(300, full.height - 60) : full.height - 44 - 110)
-                             : min(p == .episodes ? 392 : 440, full.height * 0.52)
+        let desiredMaxH: CGFloat = {
+            if tall { return isLandscape ? full.height - safeTop - safeBottom - 12 : full.height * 0.62 }
+            if p == .danmaku { return isLandscape ? full.height * 0.86 : full.height * 0.48 }
+            if p == .superRes { return isLandscape ? full.height * 0.86 : min(540, full.height * 0.72) }
+            if p == .more { return isLandscape ? full.height * 0.84 : min(520, full.height * 0.72) }
+            return isLandscape ? (p == .episodes ? min(300, full.height - 60) : full.height - 44 - 110)
+                               : min(p == .episodes ? 392 : 440, full.height * 0.52)
         }()
+        let width = min(desiredWidth, max(240, full.width - safeLead - safeTrail - 8))
+        let maxH = max(180, min(desiredMaxH, full.height - safeTop - safeBottom - 12))
         let hasInternalScroll = scrolls(p) || p == .quality
         let baseBody = VStack(spacing: 0) {
             if hasInternalScroll {
                 panelGrabber
             }
-            popoverContent(p)
+            popoverContent(p, isLandscape: isLandscape)
         }
         .frame(width: width)
         .frame(maxHeight: maxH, alignment: .top)
         .fixedSize(horizontal: false, vertical: !scrolls(p))
-        .playerPanel(landscape ? 26 : 30)
+        .playerPanel(isLandscape ? 26 : 30)
         let body = Group {
             if hasInternalScroll {
                 baseBody
@@ -1351,17 +1434,19 @@ struct PlayerScreen: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("player.popover.\(p.rawValue)")
-        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: landscape ? .trailing : .bottom)))
-        if landscape {
+        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: isLandscape ? .trailing : .bottom)))
+        if isLandscape {
             VStack {
                 if p == .danmaku || p == .superRes || p == .more || tall { Spacer(minLength: 0) }
-                HStack { Spacer(); body }
+                HStack(spacing: 0) { Spacer(minLength: 0); body }
                 Spacer(minLength: 0)
             }
-            .padding(.top, (scrolls(p)) ? 14 : 44)
-            .padding(.bottom, (p == .danmaku || p == .superRes || p == .more || tall) ? 14 : 0)
-            .padding(.trailing, (p == .danmaku || p == .superRes || p == .more || tall) ? max(16, ins.trailing) : 48)
+            .padding(.leading, safeLead)
+            .padding(.trailing, safeTrail)
+            .padding(.top, scrolls(p) ? safeTop : max(safeTop, 36))
+            .padding(.bottom, safeBottom)
             .frame(width: full.width, height: full.height)
+            .clipped()
         } else {
             VStack {
                 Spacer()
@@ -1372,16 +1457,18 @@ struct PlayerScreen: View {
                 }
             }
             .padding(.horizontal, 12)
+            .padding(.top, safeTop)
             .padding(.bottom, p == .danmaku ? max(14, ins.bottom) : (max(10, ins.bottom) + 52 + 10))
             .frame(width: full.width, height: full.height)
+            .clipped()
         }
     }
 
-    @ViewBuilder private func popoverContent(_ p: PlayerPanel) -> some View {
+    @ViewBuilder private func popoverContent(_ p: PlayerPanel, isLandscape: Bool) -> some View {
         let i = co.current ?? 0
         switch p {
         case .rates:
-            SpeedPopover(current: co.playbackRate, landscape: landscape, maxRate: co.engine.maxRate, onPick: { r in
+            SpeedPopover(current: co.playbackRate, landscape: isLandscape, maxRate: co.engine.maxRate, onPick: { r in
                 co.lockRate(r)
                 flashChrome()
             }, onClose: { closePanel() })
@@ -1395,18 +1482,24 @@ struct PlayerScreen: View {
                 }
             }.scrollIndicators(.hidden)
         case .audio:
-            VStack(alignment: .leading, spacing: 0) {
-                TrackPopover(title: "音轨", options: co.audioOptions, selected: co.audioSelected, allowsOff: false,
-                             emptyText: "当前视频只有一条音轨") { o in if let o { co.selectAudio(o) }; closePanel() }
-                do {
-                    Rectangle().fill(.white.opacity(0.10)).frame(height: 1).padding(.horizontal, 14)
-                    TrackPopover(title: "字幕", options: co.subtitleOptions, selected: co.subtitleSelected, allowsOff: true,
-                                 emptyText: "当前视频没有可选字幕") { o in co.selectSubtitle(o); closePanel() }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    TrackPopover(title: "音轨", options: co.audioOptions, selected: co.audioSelected, allowsOff: false,
+                                 emptyText: "当前视频只有一条音轨") { o in if let o { co.selectAudio(o) }; closePanel() }
+                    do {
+                        Rectangle().fill(.white.opacity(0.10)).frame(height: 1).padding(.horizontal, 14)
+                        TrackPopover(title: "字幕", options: co.subtitleOptions, selected: co.subtitleSelected, allowsOff: true,
+                                     emptyText: "当前视频没有可选字幕") { o in co.selectSubtitle(o); closePanel() }
+                    }
                 }
             }
+            .scrollIndicators(.hidden)
         case .subtitles:
-            TrackPopover(title: "字幕", options: co.subtitleOptions, selected: co.subtitleSelected, allowsOff: true,
-                         emptyText: "当前视频没有可选字幕") { o in co.selectSubtitle(o); closePanel() }
+            ScrollView {
+                TrackPopover(title: "字幕", options: co.subtitleOptions, selected: co.subtitleSelected, allowsOff: true,
+                             emptyText: "当前视频没有可选字幕") { o in co.selectSubtitle(o); closePanel() }
+            }
+            .scrollIndicators(.hidden)
         case .guide:
             if co.episodes.indices.contains(i) {
                 GuidePopover(series: series, channel: co.episodes[i], replaying: co.replay,
@@ -1416,7 +1509,7 @@ struct PlayerScreen: View {
         case .episodes:
             if co.channelList {
                 ChannelsPopover(series: series, channels: co.episodes, current: i) { idx in
-                    if landscape { co.select(idx); flashChrome() } else { closePanel(); co.select(idx) }
+                    if isLandscape { co.select(idx); flashChrome() } else { closePanel(); co.select(idx) }
                 }
             } else {
                 EpisodesPopover(episodes: co.episodes, current: i,
@@ -1476,9 +1569,15 @@ struct PlayerScreen: View {
         }
     }
 
+    private static let releaseDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_Hans_CN")
+        f.dateFormat = "yyyy年MM月dd日"
+        return f
+    }()
+
     private static func date(_ t: Int) -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy年MM月dd日"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(t)))
+        releaseDateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(t)))
     }
 
     /// 播放源 rows: the current source, plus the same title on the other short-drama source (红果 ⇄ 黄果).

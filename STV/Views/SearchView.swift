@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 enum SearchScopeMode: Hashable {
@@ -197,11 +198,13 @@ struct SearchView: View {
     /// 搜索发现 picks for the current seed (shuffled once, not per body).
     @State private var discover: [String] = []
     @State private var editingHistory = false
+    @State private var hasManualScopeSelection = false
     @FocusState private var searchFocused: Bool
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var pluginStore = PluginStore.shared
+    @ObservedObject private var tvboxStore = TVBoxStore.shared
 
     @MainActor
     init(pushed: Bool = false, initialQuery: String? = nil, initialSource: DramaSource? = nil, initialFolderID: String? = nil, startEditingHistory: Bool = false) {
@@ -386,6 +389,7 @@ struct SearchView: View {
                             ForEach(atMentionCandidates, id: \.self) { cand in
                                 Button {
                                     DS.tick()
+                                    hasManualScopeSelection = true
                                     source = cand
                                     scopeMode = .single(cand)
                                     query = ""
@@ -417,6 +421,7 @@ struct SearchView: View {
                 activeScope: scopeMode,
                 displayName: displayName(for:),
                 onSelectScope: { nextScope in
+                    hasManualScopeSelection = true
                     scopeMode = nextScope
                     if case .single(let s) = nextScope { source = s }
                     retriggerSearchIfNeeded()
@@ -490,26 +495,13 @@ struct SearchView: View {
             }
         }
         .compatOnChange(of: gate.searchSources) {
-            let eligible = gate.searchSources
-            if let first = eligible.first, !eligible.contains(source) { source = first }
-            if case .single(let cur) = scopeMode, !eligible.contains(cur) {
-                scopeMode = eligible.count > 1 ? .all : (eligible.first.map(SearchScopeMode.single) ?? .all)
-            }
-            if let filter = selectedSourceFilter, !eligible.contains(filter) {
-                selectedSourceFilter = nil
-            }
-            if eligible.isEmpty {
-                suggestionTask?.cancel()
-                suggestions = []
-                localSuggestions = []
-                lastRunKey = ""
-                session.clear()
-            } else if !submitted.isEmpty {
-                lastRunKey = ""
-                run()
-            } else {
-                updateSuggestions(query)
-            }
+            handleSearchSourcesChanged()
+        }
+        .compatOnChange(of: tvboxStore.loaded) {
+            handleSearchSourcesChanged()
+        }
+        .compatOnChange(of: tvboxStore.repos.count) {
+            handleSearchSourcesChanged()
         }
         .compatOnChange(of: pluginStore.revision) {
             if let first = gate.searchSources.first, !gate.searchSources.contains(source) { source = first }
@@ -571,6 +563,60 @@ struct SearchView: View {
         return session.flatItems.filter { $0.source == src }
     }
 
+    private var discreteGridToggleKey: String {
+        "\(session.sortMode.rawValue)|\(session.typeFilter.rawValue)|\(groupSameTitle)|\(selectedSourceFilter?.rawValue ?? "")"
+    }
+
+    private var orderedSourceStatuses: [SourceSearchStatus] {
+        let activelyFetching = session.isSearching || session.isLoadingMore
+        var hits: [(status: SourceSearchStatus, count: Int, latencyMs: Int, index: Int)] = []
+        var pending: [SourceSearchStatus] = []
+        var empty: [SourceSearchStatus] = []
+        var stopped: [SourceSearchStatus] = []
+        var tail: [SourceSearchStatus] = []
+
+        for (idx, status) in session.sourceStatuses.enumerated() {
+            switch status.state {
+            case .success(let count, let latencyMs):
+                if count > 0 {
+                    hits.append((status, count, latencyMs, idx))
+                } else {
+                    empty.append(status)
+                }
+            case .pending:
+                if activelyFetching {
+                    pending.append(status)
+                } else {
+                    stopped.append(status)
+                }
+            case .failed(let reason) where reason == "已停止":
+                stopped.append(status)
+            case .timeout, .failed, .circuitOpen:
+                tail.append(status)
+            }
+        }
+
+        hits.sort { lhs, rhs in
+            if let filter = selectedSourceFilter {
+                let la = lhs.status.source == filter
+                let ra = rhs.status.source == filter
+                if la != ra { return la }
+            }
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            if lhs.latencyMs != rhs.latencyMs { return lhs.latencyMs < rhs.latencyMs }
+            return lhs.index < rhs.index
+        }
+
+        var ordered: [SourceSearchStatus] = []
+        ordered.reserveCapacity(session.sourceStatuses.count)
+        for h in hits { ordered.append(h.status) }
+        ordered.append(contentsOf: pending)
+        ordered.append(contentsOf: empty)
+        ordered.append(contentsOf: stopped)
+        ordered.append(contentsOf: tail)
+        return ordered
+    }
+
     @ViewBuilder private var results: some View {
         let groups = displayedGroups
         let flats = displayedFlatItems
@@ -627,23 +673,33 @@ struct SearchView: View {
                 } else {
                     DSEmptyState("无搜索结果", systemImage: "magnifyingglass", message: "没有找到与“\(submitted)”相关的内容")
                 }
-            } else if groupSameTitle {
-                RankedGroupedSearchGrid(
-                    groups: groups,
-                    displayName: displayName(for:),
-                    selectedSourceFilter: selectedSourceFilter,
-                    hasMore: selectedSourceFilter == nil && session.hasMore,
-                    loading: session.isLoadingMore,
-                    onOpenMulti: { pickedGroup = $0 },
-                    loadMore: { session.loadMore() }
-                )
             } else {
-                NumberedGrid(
-                    items: flats,
-                    numbered: false,
-                    hasMore: selectedSourceFilter == nil && session.hasMore,
-                    loading: session.isLoadingMore
-                ) { session.loadMore() }
+                Group {
+                    if groupSameTitle {
+                        RankedGroupedSearchGrid(
+                            groups: groups,
+                            displayName: displayName(for:),
+                            selectedSourceFilter: selectedSourceFilter,
+                            hasMore: selectedSourceFilter == nil && session.hasMore,
+                            loading: session.isLoadingMore,
+                            onOpenMulti: { pickedGroup = $0 },
+                            loadMore: { session.loadMore() }
+                        )
+                    } else {
+                        NumberedGrid(
+                            items: flats,
+                            numbered: false,
+                            hasMore: selectedSourceFilter == nil && session.hasMore,
+                            loading: session.isLoadingMore
+                        ) { session.loadMore() }
+                    }
+                }
+                .animation(DS.motion(DS.select, reduce: reduceMotion), value: discreteGridToggleKey)
+                .transaction { txn in
+                    // Strip inherited layout animations during streaming batch updates;
+                    // inner `.animation(..., value: discreteGridToggleKey)` still animates discrete user toggles.
+                    txn.animation = nil
+                }
             }
         }
         .padding(.vertical, 8)
@@ -654,7 +710,7 @@ struct SearchView: View {
             HStack(spacing: 8) {
                 if session.isSearching {
                     PulsingLiveDot(color: STVTheme.accent, reduceMotion: reduceMotion)
-                    Text("并发搜源 \(session.completedCount)/\(session.totalSources) · \(session.elapsedMs)ms · 已命中 \(session.groups.count) 部")
+                    Text("全源并发搜 \(session.completedCount)/\(session.totalSources) · \(session.elapsedMs)ms · 已命中 \(session.groups.count) 部")
                         .dsFont(12.5, .semibold, relativeTo: .footnote)
                         .monospacedDigit()
                         .foregroundStyle(STVTheme.text)
@@ -672,7 +728,7 @@ struct SearchView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                     } else {
-                        Text("并发搜源 \(session.completedCount)/\(session.totalSources) · \(session.elapsedMs)ms · 已命中 \(session.groups.count) 部")
+                        Text("全源并发搜 \(session.completedCount)/\(session.totalSources) · \(session.elapsedMs)ms · 已命中 \(session.groups.count) 部")
                             .dsFont(12.5, .medium, relativeTo: .footnote)
                             .monospacedDigit()
                             .foregroundStyle(STVTheme.secondary)
@@ -683,7 +739,29 @@ struct SearchView: View {
 
                 Spacer(minLength: 4)
 
-                if session.fromCache {
+                if session.isSearching {
+                    Button {
+                        DS.tick()
+                        lastRunKey = ""
+                        session.stopSearching()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text("停止")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(DSTone.danger)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(DSTone.dangerSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(DSTone.danger.opacity(0.32), lineWidth: 0.7))
+                    }
+                    .buttonStyle(PressScale())
+                    .fixedSize()
+                    .accessibilityLabel("停止搜索")
+                    .accessibilityIdentifier("search.stopButton")
+                } else if session.fromCache {
                     HStack(spacing: 5) {
                         HStack(spacing: 3) {
                             Image(systemName: "bolt.fill")
@@ -731,25 +809,25 @@ struct SearchView: View {
 
             if session.isSearching && session.totalSources > 0 {
                 let ratio = min(1.0, max(0.06, Double(session.completedCount) / Double(max(1, session.totalSources))))
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(STVTheme.glass)
-                        Capsule()
+                Capsule()
+                    .fill(STVTheme.glass)
+                    .overlay(alignment: .leading) {
+                        Rectangle()
                             .fill(STVTheme.accent)
-                            .frame(width: geo.size.width * ratio)
-                            .animation(DS.motion(.easeOut(duration: 0.22), reduce: reduceMotion), value: ratio)
+                            .scaleEffect(x: ratio, y: 1, anchor: .leading)
+                            .animation(DS.motion(.easeOut(duration: 0.2), reduce: reduceMotion), value: ratio)
                     }
-                }
-                .frame(height: 3)
+                    .clipShape(Capsule())
+                    .frame(height: 3)
             }
         }
         .padding(.horizontal, 16)
     }
 
     private var liveSourceStatusStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+        let ordered = orderedSourceStatuses
+        return ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 6) {
                 if selectedSourceFilter != nil {
                     Button {
                         DS.tick()
@@ -772,11 +850,16 @@ struct SearchView: View {
                     .buttonStyle(PressScale())
                 }
 
-                ForEach(session.sourceStatuses) { status in
+                ForEach(ordered) { status in
                     sourceStatusPill(status)
                 }
             }
+            .frame(height: 28)
             .padding(.horizontal, 16)
+            .animation(DS.motion(DS.select, reduce: reduceMotion), value: selectedSourceFilter)
+            .transaction { txn in
+                txn.animation = nil
+            }
         }
     }
 
@@ -785,12 +868,19 @@ struct SearchView: View {
         let name = displayName(for: status.source)
         switch status.state {
         case .pending:
+            let active = session.isSearching || session.isLoadingMore
             HStack(spacing: 5) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.75)
-                    .frame(width: 11, height: 11)
-                Text(name)
+                if active {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                        .frame(width: 11, height: 11)
+                } else {
+                    Circle()
+                        .fill(STVTheme.tertiary)
+                        .frame(width: 6, height: 6)
+                }
+                Text(active ? name : "\(name) 已停止")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(STVTheme.secondary)
                     .lineLimit(1)
@@ -870,19 +960,20 @@ struct SearchView: View {
             .overlay(Capsule().strokeBorder(DSTone.danger.opacity(0.32), lineWidth: 0.7))
 
         case .failed(let reason):
+            let stopped = reason == "已停止"
             HStack(spacing: 4) {
                 Circle()
-                    .fill(DSTone.danger.opacity(0.8))
+                    .fill(stopped ? STVTheme.tertiary : DSTone.danger.opacity(0.8))
                     .frame(width: 6, height: 6)
-                Text("\(name) 失败")
+                Text(stopped ? "\(name) 已停止" : "\(name) 失败")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(DSTone.danger.opacity(0.9))
+                    .foregroundStyle(stopped ? STVTheme.secondary : DSTone.danger.opacity(0.9))
                     .lineLimit(1)
             }
             .padding(.horizontal, 9)
             .frame(height: 26)
-            .background(DSTone.dangerSoft.opacity(0.7), in: Capsule())
-            .overlay(Capsule().strokeBorder(DSTone.danger.opacity(0.24), lineWidth: 0.7))
+            .background(stopped ? STVTheme.glass : DSTone.dangerSoft.opacity(0.7), in: Capsule())
+            .overlay(Capsule().strokeBorder(stopped ? STVTheme.cardBorder : DSTone.danger.opacity(0.24), lineWidth: 0.7))
             .accessibilityHint(reason)
         }
     }
@@ -1280,11 +1371,13 @@ struct SearchView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     scopePill(title: "全站并发", icon: "globe", active: scopeMode == .all) {
+                        hasManualScopeSelection = true
                         scopeMode = .all
                     }
                     ForEach(validFolders) { f in
                         let cnt = sources.filter { f.sourceKeys.contains("site:" + $0.rawValue) }.count
                         scopePill(title: "\(f.name) \(cnt)", icon: "folder.fill", active: scopeMode == .folder(f.id)) {
+                            hasManualScopeSelection = true
                             scopeMode = .folder(f.id)
                         }
                     }
@@ -1295,6 +1388,7 @@ struct SearchView: View {
                             icon: nil,
                             active: scopeMode == .single(s)
                         ) {
+                            hasManualScopeSelection = true
                             source = s
                             scopeMode = .single(s)
                         }
@@ -1395,6 +1489,7 @@ struct SearchView: View {
             let rest = String(q[q.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !token.isEmpty, !rest.isEmpty,
                let matched = gate.searchSources.first(where: { PinyinMatcher.matches(displayName(for: $0), rawId: $0.rawValue, query: token) }) {
+                hasManualScopeSelection = true
                 source = matched
                 scopeMode = .single(matched)
                 q = rest
@@ -1408,6 +1503,32 @@ struct SearchView: View {
         LibraryStore.shared.addSearch(q)
         submitted = q
         run()
+    }
+
+    private func handleSearchSourcesChanged() {
+        let eligible = gate.searchSources
+        if let first = eligible.first, !eligible.contains(source) { source = first }
+        if case .single(let cur) = scopeMode {
+            if !eligible.contains(cur) {
+                scopeMode = eligible.count > 1 ? .all : (eligible.first.map(SearchScopeMode.single) ?? .all)
+            } else if !hasManualScopeSelection && initialSource == nil && initialFolderID == nil && eligible.count > 1 {
+                scopeMode = .all
+            }
+        }
+        if let filter = selectedSourceFilter, !eligible.contains(filter) {
+            selectedSourceFilter = nil
+        }
+        if eligible.isEmpty {
+            suggestionTask?.cancel()
+            suggestions = []
+            localSuggestions = []
+            lastRunKey = ""
+            session.clear()
+        } else if !submitted.isEmpty {
+            run()
+        } else {
+            updateSuggestions(query)
+        }
     }
 
     private func run(forceRefresh: Bool = false) {
@@ -1430,7 +1551,7 @@ struct SearchView: View {
         case .folder(let fid):
             let folderKeys = Set(gate.homeFolders.first(where: { $0.id == fid })?.sourceKeys ?? [])
             let matched = gate.searchSources.filter { folderKeys.contains("site:" + $0.rawValue) }
-            targets = matched.isEmpty ? Array(gate.searchSources.prefix(12)) : matched
+            targets = matched
             scopeKey = "folder:\(fid)"
 
         case .all:
@@ -1440,7 +1561,7 @@ struct SearchView: View {
                 if pa != pb { return pa }
                 return false
             }
-            targets = Array(ordered.prefix(12))
+            targets = ordered
             scopeKey = "all"
         }
 
@@ -1538,15 +1659,33 @@ private struct PulsingLiveDot: View {
     let color: Color
     let reduceMotion: Bool
     @State private var pulsing = false
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    private var shouldAnimate: Bool {
+        !reduceMotion && !lowPower && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
 
     var body: some View {
         ZStack {
-            if !reduceMotion {
+            if shouldAnimate {
                 Circle()
                     .fill(color.opacity(0.34))
                     .frame(width: 12, height: 12)
                     .scaleEffect(pulsing ? 1.38 : 0.72)
                     .opacity(pulsing ? 0.0 : 0.9)
+                    .onAppear {
+                        pulsing = false
+                        withAnimation(.easeOut(duration: 1.05).repeatForever(autoreverses: false)) {
+                            pulsing = true
+                        }
+                    }
+                    .onDisappear {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            pulsing = false
+                        }
+                    }
             }
             Circle()
                 .fill(color)
@@ -1554,10 +1693,10 @@ private struct PulsingLiveDot: View {
         }
         .frame(width: 12, height: 12)
         .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeOut(duration: 1.05).repeatForever(autoreverses: false)) {
-                pulsing = true
-            }
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
     }
 }
@@ -1598,8 +1737,9 @@ private struct RankedGroupedSearchGrid: View {
 
     var body: some View {
         let trigger = groups.dropLast(max(0, min(groups.count - 1, cols.count * 3))).last?.id
+        let lastID = groups.last?.id
         LazyVGrid(columns: cols, spacing: 16) {
-            ForEach(Array(groups.enumerated()), id: \.element.id) { i, g in
+            ForEach(groups) { g in
                 let series = displaySeries(for: g)
                 Group {
                     if g.sourceCount > 1 {
@@ -1617,7 +1757,7 @@ private struct RankedGroupedSearchGrid: View {
                         .buttonStyle(PressScale(scale: 0.97))
                     }
                 }
-                .onAppear { if hasMore, !loading, g.id == trigger || i == groups.count - 1 { loadMore() } }
+                .onAppear { if hasMore, !loading, g.id == trigger || g.id == lastID { loadMore() } }
             }
             if loading {
                 ForEach(0..<cols.count, id: \.self) { _ in
@@ -1946,12 +2086,43 @@ private struct SearchSourcePickerSheet: View {
             return p.manifest.type == .shortdrama ? "短剧" : "长视频"
         }
         if s.cmsKey != nil { return "采集站" }
+        if s.isTVBox { return "TVBox" }
         return "内置"
     }
 
+    private var availableCategories: [String] {
+        var cats = ["全部", "短剧", "长视频", "采集站"]
+        if sources.contains(where: \.isTVBox) { cats.append("TVBox") }
+        return cats
+    }
+
+    private var sourceBreakdownText: String {
+        var pluginCount = 0
+        var cmsCount = 0
+        var tvboxCount = 0
+        var builtinCount = 0
+        for s in sources {
+            if s.pluginID != nil { pluginCount += 1 }
+            else if s.cmsKey != nil { cmsCount += 1 }
+            else if s.isTVBox { tvboxCount += 1 }
+            else { builtinCount += 1 }
+        }
+        var parts: [String] = []
+        if pluginCount > 0 { parts.append("插件 \(pluginCount)") }
+        if cmsCount > 0 { parts.append("采集站 \(cmsCount)") }
+        if tvboxCount > 0 { parts.append("TVBox \(tvboxCount)") }
+        if builtinCount > 0 { parts.append("内置 \(builtinCount)") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var activeCategoryFilter: String {
+        availableCategories.contains(categoryFilter) ? categoryFilter : "全部"
+    }
+
     private var filteredSources: [DramaSource] {
-        sources.filter { s in
-            if categoryFilter != "全部" && categoryName(for: s) != categoryFilter { return false }
+        let activeCat = activeCategoryFilter
+        return sources.filter { s in
+            if activeCat != "全部" && categoryName(for: s) != activeCat { return false }
             return PinyinMatcher.matches(displayName(s), rawId: s.rawValue, query: filterText)
         }
     }
@@ -1966,8 +2137,8 @@ private struct SearchSourcePickerSheet: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(["全部", "短剧", "长视频", "采集站"], id: \.self) { cat in
-                                let on = categoryFilter == cat
+                            ForEach(availableCategories, id: \.self) { cat in
+                                let on = activeCategoryFilter == cat
                                 Button {
                                     DS.tick()
                                     categoryFilter = cat
@@ -1983,25 +2154,39 @@ private struct SearchSourcePickerSheet: View {
                         }
                     }
 
-                    if filterText.isEmpty && categoryFilter == "全部" {
+                    if filterText.isEmpty && activeCategoryFilter == "全部" {
                         HStack(spacing: 8) {
                             Button {
                                 DS.tick()
                                 onSelectScope(.all)
                                 dismiss()
                             } label: {
-                                HStack(spacing: 6) {
+                                HStack(spacing: 8) {
                                     Image(systemName: "globe")
-                                    Text("全站智能并发搜（前 12 源 · 边搜边显）")
-                                        .font(.system(size: 13.5, weight: .semibold))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("全站全源并发搜（全部 \(sources.count) 源 · 边搜边显）")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                        if !sourceBreakdownText.isEmpty {
+                                            Text(sourceBreakdownText)
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .monospacedDigit()
+                                                .foregroundStyle(activeScope == .all ? STVTheme.accent.opacity(0.85) : STVTheme.secondary)
+                                        }
+                                    }
                                     Spacer()
                                     if activeScope == .all {
                                         Image(systemName: "checkmark").foregroundStyle(STVTheme.accent)
                                     }
                                 }
                                 .foregroundStyle(activeScope == .all ? STVTheme.accent : STVTheme.text)
-                                .padding(.horizontal, 14).frame(minHeight: 42)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .frame(minHeight: 44)
                                 .background(activeScope == .all ? STVTheme.accentSoft : STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(activeScope == .all ? STVTheme.accentLine : STVTheme.cardBorder, lineWidth: 0.8)
+                                )
                             }
                             .buttonStyle(PressScale(scale: 0.99))
                         }

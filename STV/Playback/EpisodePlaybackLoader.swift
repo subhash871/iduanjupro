@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 /// Downloads a resolved hongguo MP4, decrypts CENC (AES-CTR) locally, and returns a playable file URL.
 enum EpisodePlaybackLoader {
@@ -124,17 +125,64 @@ enum EpisodePlaybackLoader {
             }
             defer { try? FileManager.default.removeItem(at: tmp) }
             try Task.checkCancellation()
-            let data = try Data(contentsOf: tmp, options: .mappedIfSafe)
-            if stream.key.isEmpty {
-                try data.write(to: out, options: .atomic)
-            } else {
-                var bytes = [UInt8](data)
-                try CENCDecryptor.decrypt(&bytes, keyHex: stream.key)
-                try Task.checkCancellation()
-                try Data(bytes).write(to: out, options: .atomic)
+            if !stream.key.isEmpty {
+                try decryptFile(tmp, key: stream.key)
+            }
+            try Task.checkCancellation()
+            // Both paths are in the app sandbox. Only publish a complete file, even on replacement.
+            guard rename(tmp.path, out.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             pruneCache(keep: 24)
             return out
+        }
+    }
+
+    private static func decryptFile(_ url: URL, key: String) throws {
+        let file = try FileHandle(forUpdating: url)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        try file.seek(toOffset: 0)
+        let chunk = 1 << 20
+        var header = Data()
+        while header.count < 8 * chunk {
+            try Task.checkCancellation()
+            guard let part = try file.read(upToCount: chunk), !part.isEmpty else { break }
+            header.append(part)
+            let location = CENCDecryptor.moovLocation(Array(header))
+            if location == .more { continue }
+            // Fragmented files and external auxiliary data require the complete sample tables.
+            guard case .end(let end) = location, end >= 8, end <= 8 * chunk else { break }
+            if end > header.count { continue }
+            header.count = end
+            guard header.range(of: Data("mvex".utf8)) == nil,
+                  header.range(of: Data("saio".utf8)) == nil,
+                  let plan = try CENCDecryptor.rangePlan(header: Array(header), keyHex: key) else { break }
+            guard plan.validate(fileLength: length) else { throw URLError(.cannotDecodeContentData) }
+            var offset: UInt64 = 0
+            while offset < length {
+                try Task.checkCancellation()
+                try file.seek(toOffset: offset)
+                guard var block = try file.read(upToCount: chunk), !block.isEmpty else {
+                    throw URLError(.cannotDecodeContentData)
+                }
+                try plan.apply(&block, at: Int(offset))
+                try file.seek(toOffset: offset)
+                try file.write(contentsOf: block)
+                offset += UInt64(block.count)
+            }
+            return
+        }
+
+        // Fragmented, tail-moov, or external-auxiliary encrypted files fall back to the full-buffer decryptor.
+        try Task.checkCancellation()
+        var bytes = Array(try Data(contentsOf: url, options: .alwaysMapped))
+        guard try CENCDecryptor.decrypt(&bytes, keyHex: key) else { return }
+        try Task.checkCancellation()
+        try file.seek(toOffset: 0)
+        try bytes.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+            guard let base = buffer.baseAddress else { throw URLError(.cannotDecodeContentData) }
+            try file.write(contentsOf: Data(bytesNoCopy: base, count: buffer.count, deallocator: .none))
         }
     }
 
@@ -145,7 +193,8 @@ enum EpisodePlaybackLoader {
         let start = ProcessInfo.processInfo.systemUptime
         do {
             let (file, response) = try await session(direct: direct).download(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  ((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > 0 else {
                 try? FileManager.default.removeItem(at: file)
                 throw URLError(.badServerResponse)
             }

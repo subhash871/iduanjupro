@@ -1,4 +1,56 @@
+import Combine
 import SwiftUI
+
+/// Shared event-driven monitor for Low Power Mode and elevated device thermal state (`.serious` / `.critical`).
+/// Used across Liquid Glass, Home surfaces, and RootTabView to shed expensive multi-pass backdrop blurs,
+/// offscreen shadows, and non-essential motion when the device is hot or conserving battery.
+@MainActor
+final class GlassThermalMonitor: ObservableObject {
+    static let shared = GlassThermalMonitor()
+
+    @Published private(set) var isLowPowerMode: Bool
+    @Published private(set) var isThermalElevated: Bool
+
+    /// True when Low Power Mode is enabled or thermal state is `.serious` / `.critical`.
+    var prefersLightweightSurface: Bool { isLowPowerMode || isThermalElevated }
+
+    nonisolated static var currentPrefersLightweightSurface: Bool {
+        let process = ProcessInfo.processInfo
+        return process.isLowPowerModeEnabled
+            || process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+    }
+
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let process = ProcessInfo.processInfo
+        isLowPowerMode = process.isLowPowerModeEnabled
+        isThermalElevated = process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+
+        let nc = NotificationCenter.default
+        for name in [Notification.Name.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
+            observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refresh()
+                }
+            })
+        }
+    }
+
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func refresh() {
+        let process = ProcessInfo.processInfo
+        let nextLowPower = process.isLowPowerModeEnabled
+        let nextElevated = process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        if isLowPowerMode != nextLowPower { isLowPowerMode = nextLowPower }
+        if isThermalElevated != nextElevated { isThermalElevated = nextElevated }
+    }
+}
 
 // Liquid Glass, in one place.
 //
@@ -25,17 +77,11 @@ extension View {
     /// Liquid Glass behind this view, clipped to `shape`.
     /// `interactive`: the material reacts to touch (buttons, chips, sliders).
     /// `onMedia`: this floats over video / artwork, so the fallback stays dark in both colour schemes.
+    /// Automatically degrades to a lightweight smoked translucent surface under Low Power Mode or
+    /// `.serious`/`.critical` thermal pressure to avoid multi-pass backdrop blurs on a hot GPU.
     @ViewBuilder
     func liquidGlass<S: Shape>(_ shape: S, tone: LiquidGlassTone = .regular, interactive: Bool = false, onMedia: Bool = false) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            self.glassEffect(LiquidGlassTone.system(tone, interactive: interactive, onMedia: onMedia), in: shape)
-        } else {
-            self.modifier(LiquidGlassFallback(shape: shape, tone: tone, onMedia: onMedia))
-        }
-        #else
-        self.modifier(LiquidGlassFallback(shape: shape, tone: tone, onMedia: onMedia))
-        #endif
+        self.modifier(LiquidGlassSurfaceModifier(shape: shape, tone: tone, interactive: interactive, onMedia: onMedia))
     }
 
     func liquidGlass(corner: CGFloat, tone: LiquidGlassTone = .regular, interactive: Bool = false, onMedia: Bool = false) -> some View {
@@ -153,13 +199,93 @@ extension LiquidGlassTone {
 }
 #endif
 
+/// Routes `liquidGlass` between native iOS 26 glass, pre-iOS 26 material fallback, and a zero-blur
+/// smoked translucent surface whenever Low Power Mode, thermal pressure (`.serious`+), or Reduce Transparency is active.
+private struct LiquidGlassSurfaceModifier<S: Shape>: ViewModifier {
+    let shape: S
+    let tone: LiquidGlassTone
+    let interactive: Bool
+    let onMedia: Bool
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if reduceTransparency || thermal.prefersLightweightSurface {
+            content.modifier(LiquidGlassLightweightFallback(
+                shape: shape,
+                tone: tone,
+                onMedia: onMedia,
+                opaque: reduceTransparency
+            ))
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                content.glassEffect(LiquidGlassTone.system(tone, interactive: interactive, onMedia: onMedia), in: shape)
+            } else {
+                content.modifier(LiquidGlassFallback(shape: shape, tone: tone, onMedia: onMedia))
+            }
+            #else
+            content.modifier(LiquidGlassFallback(shape: shape, tone: tone, onMedia: onMedia))
+            #endif
+        }
+    }
+}
+
+/// Single-pass translucent smoked (or opaque under Reduce Transparency) surface with a crisp hairline rim.
+/// Avoids live backdrop sampling / multi-pass Metal blur when the GPU is hot or Low Power Mode is enabled.
+private struct LiquidGlassLightweightFallback<S: Shape>: ViewModifier {
+    let shape: S
+    let tone: LiquidGlassTone
+    let onMedia: Bool
+    let opaque: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    private var dark: Bool { onMedia || scheme == .dark }
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                shape.fill(surfaceFill)
+            }
+            .overlay {
+                shape.stroke(
+                    dark ? Color.white.opacity(0.18) : Color.black.opacity(0.10),
+                    lineWidth: 0.75
+                )
+                .allowsHitTesting(false)
+            }
+            .clipShape(shape)
+    }
+
+    private var surfaceFill: Color {
+        if opaque {
+            switch tone {
+            case .tinted(let c): return c
+            default: return dark ? Color(white: 0.13) : Color(white: 0.97)
+            }
+        }
+        switch tone {
+        case .regular:
+            return dark ? Color(white: 0.11).opacity(0.84) : Color(white: 0.97).opacity(0.88)
+        case .panel:
+            return dark ? Color(white: 0.08).opacity(0.90) : Color(white: 0.96).opacity(0.92)
+        case .clear:
+            return onMedia
+                ? Color.black.opacity(0.56)
+                : (dark ? Color(white: 0.12).opacity(0.76) : Color(white: 0.97).opacity(0.82))
+        case .tinted(let c):
+            return c.opacity(0.88)
+        }
+    }
+}
+
 /// Pre-iOS 26 look. One material, one tint, one rim: shared by every surface so nothing is hand-rolled per screen.
 private struct LiquidGlassFallback<S: Shape>: ViewModifier {
     let shape: S
     let tone: LiquidGlassTone
     let onMedia: Bool
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var dark: Bool { onMedia || scheme == .dark }
 
@@ -167,20 +293,16 @@ private struct LiquidGlassFallback<S: Shape>: ViewModifier {
         content
             .background {
                 ZStack {
-                    if reduceTransparency {
-                        shape.fill(dark ? Color(white: 0.13) : Color(white: 0.97))
-                    } else {
-                        shape.fill(tone == .panel ? Material.regularMaterial : Material.ultraThinMaterial).environment(\.colorScheme, dark ? .dark : .light)
-                        shape.fill(wash)
-                        // Subtle top specular sheen so pre-iOS 26 glass reads luminous instead of flat frosted.
-                        shape.fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(dark ? 0.14 : 0.42), Color.white.opacity(0.0)],
-                                startPoint: .top,
-                                endPoint: .center
-                            )
+                    shape.fill(tone == .panel ? Material.regularMaterial : Material.ultraThinMaterial).environment(\.colorScheme, dark ? .dark : .light)
+                    shape.fill(wash)
+                    // Subtle top specular sheen so pre-iOS 26 glass reads luminous instead of flat frosted.
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(dark ? 0.14 : 0.42), Color.white.opacity(0.0)],
+                            startPoint: .top,
+                            endPoint: .center
                         )
-                    }
+                    )
                 }
             }
             .overlay {
@@ -212,17 +334,26 @@ struct LiquidEdgeFade: View {
     var visible = true
     var alwaysSolid = false
     var overhang: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(edge: VerticalEdge = .top, visible: Bool = true, alwaysSolid: Bool = false, overhang: CGFloat = 0) {
+        self.edge = edge
+        self.visible = visible
+        self.alwaysSolid = alwaysSolid
+        self.overhang = overhang
+    }
 
     var body: some View {
+        let anim: Animation? = reduceMotion ? nil : .easeOut(duration: 0.18)
         STVTheme.bg
             .overlay(alignment: edge == .top ? .bottom : .top) {
                 Hairline()
                     .opacity(visible ? 1 : 0)
-                    .animation(.easeOut(duration: 0.18), value: visible)
+                    .animation(anim, value: visible)
             }
             .ignoresSafeArea(edges: edge == .top ? .top : .bottom)
             .opacity((alwaysSolid || visible) ? 1 : 0)
-            .animation(.easeOut(duration: 0.18), value: visible)
+            .animation(anim, value: visible)
             .allowsHitTesting(false)
     }
 }
@@ -471,6 +602,7 @@ private struct CollapsibleTopBarModifier<Bar: View>: ViewModifier {
     let bar: Bar
     @State private var metrics = TopBarMetrics()
     @State private var collapseProgress: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         let clamped = collapsible ? min(max(collapseProgress, 0), 1) : 0
@@ -520,7 +652,7 @@ private struct CollapsibleTopBarModifier<Bar: View>: ViewModifier {
             }
             .compatOnChange(of: collapsible) { on in
                 if !on && collapseProgress > 0 {
-                    withAnimation(.easeOut(duration: 0.2)) { collapseProgress = 0 }
+                    withAnimation(DS.motion(.easeOut(duration: 0.2), reduce: reduceMotion)) { collapseProgress = 0 }
                 }
             }
     }
@@ -528,12 +660,25 @@ private struct CollapsibleTopBarModifier<Bar: View>: ViewModifier {
 
 /// Groups neighbouring glass so the system renders (and morphs) it as one layer. Also the cheap way to draw
 /// several glass controls: one container samples the backdrop once.
+/// Bypasses `GlassEffectContainer` when Low Power Mode, elevated thermal state, or Reduce Transparency is active.
 struct LiquidGlassGroup<Content: View>: View {
     var spacing: CGFloat? = nil
     @ViewBuilder var content: Content
+
+    var body: some View {
+        LiquidGlassGroupHost(spacing: spacing, content: content)
+    }
+}
+
+private struct LiquidGlassGroupHost<Content: View>: View {
+    let spacing: CGFloat?
+    let content: Content
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     var body: some View {
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), !thermal.prefersLightweightSurface && !reduceTransparency {
             GlassEffectContainer(spacing: spacing) { content }
         } else {
             content
@@ -562,6 +707,8 @@ struct LiquidGlassButtonStyle: ButtonStyle {
         let corner: CGFloat?
         @Environment(\.isEnabled) private var enabled
         @Environment(\.onGlass) private var onGlass
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @ObservedObject private var thermal = GlassThermalMonitor.shared
         var body: some View {
             let tone: LiquidGlassTone = prominent ? .tinted(tint) : .regular
             let label = configuration.label
@@ -579,7 +726,7 @@ struct LiquidGlassButtonStyle: ButtonStyle {
             }
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .opacity(enabled ? 1 : 0.4)
-            .animation(DS.press, value: configuration.isPressed)
+            .animation(DS.motion(DS.press, reduce: reduceMotion || thermal.prefersLightweightSurface), value: configuration.isPressed)
         }
     }
 }

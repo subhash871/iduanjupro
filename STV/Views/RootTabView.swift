@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -22,6 +23,102 @@ extension EnvironmentValues {
     }
 }
 
+/// Narrow Combine bridge for `RootTabView` so fast-ticking playback properties (`NovelAudioEngine.$elapsed`,
+/// `MusicPlayerEngine.$activeLyricIndex`, `$sleepRemainingSec`) and unrelated `SourceGate` mutations (channel reorder,
+/// aliases, folder recents) never re-evaluate the entire app root during scrolling.
+@MainActor
+private final class RootShellObserver: ObservableObject {
+    @Published private(set) var musicShowFullPlayer: Bool
+    @Published private(set) var musicShowMiniBar: Bool
+    @Published private(set) var novelShowFullPlayer: Bool
+    @Published private(set) var novelShowMiniBar: Bool
+    @Published private(set) var showTVBoxTab: Bool
+    @Published private(set) var showMusicTab: Bool
+    @Published private(set) var showNovelTab: Bool
+
+    private var cancellables: Set<AnyCancellable> = []
+
+    init() {
+        let music = MusicPlayerEngine.shared
+        let novel = NovelAudioEngine.shared
+        let gate = SourceGate.shared
+
+        musicShowFullPlayer = music.showFullPlayer
+        musicShowMiniBar = music.shouldShowGlobalMiniBar
+        novelShowFullPlayer = novel.showFullPlayer
+        novelShowMiniBar = novel.shouldShowGlobalMiniBar
+        showTVBoxTab = gate.showTVBoxTab
+        showMusicTab = gate.showMusicTab
+        showNovelTab = gate.showNovelTab
+
+        music.$showFullPlayer
+            .removeDuplicates()
+            .sink { [weak self] next in
+                if self?.musicShowFullPlayer != next { self?.musicShowFullPlayer = next }
+            }
+            .store(in: &cancellables)
+
+        Publishers.CombineLatest4(
+            music.$currentTrack.map { $0 != nil },
+            music.$miniBarDismissed,
+            music.$showFullPlayer,
+            music.$immersiveHolders.map(\.isEmpty)
+        )
+        .map { hasTrack, dismissed, full, noImmersive in
+            hasTrack && !dismissed && !full && noImmersive
+        }
+        .removeDuplicates()
+        .sink { [weak self] next in
+            if self?.musicShowMiniBar != next { self?.musicShowMiniBar = next }
+        }
+        .store(in: &cancellables)
+
+        novel.$showFullPlayer
+            .removeDuplicates()
+            .sink { [weak self] next in
+                if self?.novelShowFullPlayer != next { self?.novelShowFullPlayer = next }
+            }
+            .store(in: &cancellables)
+
+        Publishers.CombineLatest4(
+            novel.$session.map { $0 != nil },
+            novel.$miniBarDismissed,
+            novel.$showFullPlayer,
+            novel.$isFullViewVisible
+        )
+        .combineLatest(music.$immersiveHolders.map { $0.subtracting(["novelAudio"]).isEmpty })
+        .map { state, noOtherImmersive in
+            state.0 && !state.1 && !state.2 && !state.3 && noOtherImmersive
+        }
+        .removeDuplicates()
+        .sink { [weak self] next in
+            if self?.novelShowMiniBar != next { self?.novelShowMiniBar = next }
+        }
+        .store(in: &cancellables)
+
+        gate.$showTVBoxTab
+            .removeDuplicates()
+            .sink { [weak self] next in
+                if self?.showTVBoxTab != next { self?.showTVBoxTab = next }
+            }
+            .store(in: &cancellables)
+
+        gate.$showMusicTab
+            .removeDuplicates()
+            .sink { [weak self] next in
+                if self?.showMusicTab != next { self?.showMusicTab = next }
+            }
+            .store(in: &cancellables)
+
+        gate.$showNovelTab
+            .removeDuplicates()
+            .sink { [weak self] next in
+                if self?.showNovelTab != next { self?.showNovelTab = next }
+            }
+            .store(in: &cancellables)
+    }
+}
+
 /// 四个根页面 + 窄屏底部悬浮玻璃胶囊 / 平板宽屏左侧悬浮玻璃导航轨（系统 TabBar 隐藏）。
 /// 导航栏只在根页面显示；进入详情 / 播放器等二级页面时隐藏。
 struct RootTabView: View {
@@ -33,9 +130,8 @@ struct RootTabView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject private var musicPlayer = MusicPlayerEngine.shared
-    @ObservedObject private var novelAudio = NovelAudioEngine.shared
-    @ObservedObject private var gate = SourceGate.shared
+    @StateObject private var shell = RootShellObserver()
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
     @ObservedObject private var theme = AppThemeStore.shared
     @State private var tab: Int
     @State private var previousTab: Int
@@ -93,7 +189,8 @@ struct RootTabView: View {
     var body: some View {
         GeometryReader { geo in
             let metrics = LayoutMetrics(width: geo.size.width, height: geo.size.height)
-            let navItems = Self.visibleItems(showTVBox: gate.showTVBoxTab, showMusic: gate.showMusicTab, showNovel: gate.showNovelTab)
+            let navItems = Self.visibleItems(showTVBox: shell.showTVBoxTab, showMusic: shell.showMusicTab, showNovel: shell.showNovelTab)
+            let lightweightMotion = reduceMotion || thermal.prefersLightweightSurface
             let useNativeLiquidTabBar: Bool = {
                 #if compiler(>=6.2)
                 if #available(iOS 26.0, *) {
@@ -106,22 +203,23 @@ struct RootTabView: View {
             let showRail = showNav && metrics.useRail && !useNativeLiquidTabBar
             let showBottomBar = showNav && !metrics.useRail && !useNativeLiquidTabBar
             let rootBg = STVTheme.bg
-            let playerExpanded = musicPlayer.showFullPlayer
+            let playerExpanded = shell.musicShowFullPlayer
+            let obscuredByFullPlayer = playerExpanded || shell.novelShowFullPlayer
             let clampedDrag = min(max(musicDragProgress, 0), 1)
-            let rootScale: CGFloat = (!playerExpanded || reduceMotion) ? 1.0 : (0.94 + 0.06 * clampedDrag)
-            let rootCorner: CGFloat = (!playerExpanded || reduceMotion) ? 0 : (18 * (1 - clampedDrag))
+            let rootScale: CGFloat = (!playerExpanded || lightweightMotion) ? 1.0 : (0.94 + 0.06 * clampedDrag)
+            let rootCorner: CGFloat = (!playerExpanded || lightweightMotion) ? 0 : (18 * (1 - clampedDrag))
             let rootDim: Double = playerExpanded ? (0.30 * Double(1 - clampedDrag)) : 0
             ZStack {
                 ZStack(alignment: .leading) {
                     Group {
                         #if compiler(>=6.2)
                         if #available(iOS 26.0, *), useNativeLiquidTabBar {
-                            nativeLiquidTabView(navItems: navItems, playerExpanded: playerExpanded)
+                            nativeLiquidTabView(navItems: navItems, playerExpanded: playerExpanded, obscuredByFullPlayer: obscuredByFullPlayer)
                         } else {
-                            customTabContainer(metrics: metrics)
+                            customTabContainer(metrics: metrics, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion)
                         }
                         #else
-                        customTabContainer(metrics: metrics)
+                        customTabContainer(metrics: metrics, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion)
                         #endif
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,44 +235,44 @@ struct RootTabView: View {
                                         handleTabReselect(i)
                                     }
                                     .opacity(showBottomBar ? 1 : 0)
-                                    .offset(y: showBottomBar ? 0 : (reduceMotion ? 0 : 96))
+                                    .offset(y: showBottomBar ? 0 : (lightweightMotion ? 0 : 96))
                                     .allowsHitTesting(showBottomBar)
                                     .accessibilityHidden(!showBottomBar)
-                                    .animation(DS.motion(DS.select, reduce: reduceMotion), value: showBottomBar)
+                                    .animation(DS.motion(DS.select, reduce: lightweightMotion), value: showBottomBar)
                                 }
-                                if !metrics.useRail && novelAudio.shouldShowGlobalMiniBar && !playerExpanded {
+                                if !metrics.useRail && shell.novelShowMiniBar && !playerExpanded {
                                     NovelAudioMiniPlayerBar()
                                         .frame(maxWidth: 440)
                                         .padding(.horizontal, 16)
                                         .padding(.bottom, showBottomBar ? 64 : 10)
-                                        .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
-                                        .animation(DS.motion(DS.select, reduce: reduceMotion), value: showBottomBar)
-                                } else if !metrics.useRail && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded {
+                                        .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: lightweightMotion))
+                                        .animation(DS.motion(DS.select, reduce: lightweightMotion), value: showBottomBar)
+                                } else if !metrics.useRail && shell.musicShowMiniBar && !playerExpanded {
                                     MusicMiniPlayerBar(playerNS: musicPlayerNS)
                                         .frame(maxWidth: 440)
                                         .padding(.horizontal, 16)
                                         .padding(.bottom, showBottomBar ? 64 : 10)
-                                        .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
-                                        .animation(DS.motion(DS.select, reduce: reduceMotion), value: showBottomBar)
+                                        .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: lightweightMotion))
+                                        .animation(DS.motion(DS.select, reduce: lightweightMotion), value: showBottomBar)
                                 }
                             }
-                            .animation(DS.motion(DS.select, reduce: reduceMotion), value: musicPlayer.shouldShowGlobalMiniBar)
-                            .animation(DS.motion(DS.select, reduce: reduceMotion), value: novelAudio.shouldShowGlobalMiniBar)
+                            .animation(DS.motion(DS.select, reduce: lightweightMotion), value: shell.musicShowMiniBar)
+                            .animation(DS.motion(DS.select, reduce: lightweightMotion), value: shell.novelShowMiniBar)
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        if !useNativeLiquidTabBar && metrics.useRail && novelAudio.shouldShowGlobalMiniBar && !playerExpanded {
+                        if !useNativeLiquidTabBar && metrics.useRail && shell.novelShowMiniBar && !playerExpanded {
                             NovelAudioMiniPlayerBar()
                                 .frame(maxWidth: 360)
                                 .padding(.trailing, 20)
                                 .padding(.bottom, 16)
-                                .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
-                        } else if !useNativeLiquidTabBar && metrics.useRail && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded {
+                                .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: lightweightMotion))
+                        } else if !useNativeLiquidTabBar && metrics.useRail && shell.musicShowMiniBar && !playerExpanded {
                             MusicMiniPlayerBar(playerNS: musicPlayerNS)
                                 .frame(maxWidth: 560)
                                 .padding(.trailing, 20)
                                 .padding(.bottom, 14)
-                                .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
+                                .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: lightweightMotion))
                         }
                     }
                     .compatOnChange(of: tab) { next in
@@ -185,16 +283,16 @@ struct RootTabView: View {
                         previousTab = next
                         mountedTabs.insert(next)
                     }
-                    .compatOnChange(of: musicPlayer.showFullPlayer) { open in
+                    .compatOnChange(of: shell.musicShowFullPlayer) { open in
                         if open { musicDragProgress = 0 }
                     }
-                    .compatOnChange(of: gate.showMusicTab) { on in
+                    .compatOnChange(of: shell.showMusicTab) { on in
                         if !on && tab == Self.musicTabId { tab = 0 }
                     }
-                    .compatOnChange(of: gate.showNovelTab) { on in
+                    .compatOnChange(of: shell.showNovelTab) { on in
                         if !on && tab == Self.novelTabId { tab = 0 }
                     }
-                    .compatOnChange(of: gate.showTVBoxTab) { on in
+                    .compatOnChange(of: shell.showTVBoxTab) { on in
                         if !on && tab == Self.tvboxTabId { tab = 0 }
                     }
                     .compatOnChange(of: colorScheme) { _ in
@@ -205,10 +303,10 @@ struct RootTabView: View {
                             handleTabReselect(i)
                         }
                         .opacity(showRail ? 1 : 0)
-                        .offset(x: showRail ? 0 : (reduceMotion ? 0 : -88))
+                        .offset(x: showRail ? 0 : (lightweightMotion ? 0 : -88))
                         .allowsHitTesting(showRail)
                         .accessibilityHidden(!showRail)
-                        .animation(DS.motion(DS.select, reduce: reduceMotion), value: showRail)
+                        .animation(DS.motion(DS.select, reduce: lightweightMotion), value: showRail)
                     }
                 }
                 .clipShape(UnclippedOrRoundedShape(radius: rootCorner))
@@ -220,16 +318,16 @@ struct RootTabView: View {
                             .allowsHitTesting(false)
                     }
                 }
-                .animation(DS.motion(DS.continuityExpand, reduce: reduceMotion), value: playerExpanded)
+                .animation(DS.motion(DS.continuityExpand, reduce: lightweightMotion), value: playerExpanded)
 
                 if playerExpanded {
                     MusicNowPlayingView(
                         playerNS: musicPlayerNS,
                         interactiveDragProgress: $musicDragProgress,
                         onDismiss: {
-                            withAnimation(DS.motion(DS.continuityExpand, reduce: reduceMotion)) {
+                            withAnimation(DS.motion(DS.continuityExpand, reduce: lightweightMotion)) {
                                 musicDragProgress = 1
-                                musicPlayer.showFullPlayer = false
+                                MusicPlayerEngine.shared.showFullPlayer = false
                             }
                         }
                     )
@@ -238,7 +336,7 @@ struct RootTabView: View {
                 }
             }
             .environment(\.layoutMetrics, metrics)
-            .animation(DS.motion(DS.continuityExpand, reduce: reduceMotion), value: playerExpanded)
+            .animation(DS.motion(DS.continuityExpand, reduce: lightweightMotion), value: playerExpanded)
         }
         .onAppear {
             Router.handler = { r in paths[tab].append(r) }
@@ -249,13 +347,21 @@ struct RootTabView: View {
             if ProcessInfo.processInfo.environment["STV_TD_OPEN"] == "1" { Router.push(.tdlib) }
             #endif
         }
+        .onDisappear {
+            forceExpandDockTask?.cancel()
+            forceExpandDockTask = nil
+        }
         .onReceive(RealtimeSubscriptionEngine.shared.$pendingNotificationRoute) { pending in
             guard pending != nil, let route = RealtimeSubscriptionEngine.shared.consumePendingNotificationRoute() else { return }
             Router.push(route)
         }
         // Cold start: restore a saved TDLib login (no network login, nothing is sent).
         .task { await TDLibService.shared.bootstrap() }
-        .fullScreenCover(isPresented: $novelAudio.showFullPlayer) {
+        .fullScreenCover(isPresented: Binding(
+            get: { shell.novelShowFullPlayer },
+            set: { NovelAudioEngine.shared.showFullPlayer = $0 }
+        )) {
+            let novelAudio = NovelAudioEngine.shared
             if let session = novelAudio.session {
                 switch session {
                 case let .plugin(pluginID, book, chapters, shelfBook):
@@ -283,11 +389,27 @@ struct RootTabView: View {
 
     private func triggerDockExpand() {
         forceExpandDockTask?.cancel()
-        if !forceExpandDock { forceExpandDock = true }
+        let lightweightMotion = reduceMotion || thermal.prefersLightweightSurface
+        let holdNanos: UInt64 = lightweightMotion ? 120_000_000 : 320_000_000
+        if !forceExpandDock {
+            if lightweightMotion {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { forceExpandDock = true }
+            } else {
+                forceExpandDock = true
+            }
+        }
         forceExpandDockTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 320_000_000)
+            try? await Task.sleep(nanoseconds: holdNanos)
             guard !Task.isCancelled else { return }
-            forceExpandDock = false
+            if reduceMotion || thermal.prefersLightweightSurface {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { forceExpandDock = false }
+            } else {
+                forceExpandDock = false
+            }
         }
     }
 
@@ -303,30 +425,30 @@ struct RootTabView: View {
     }
 
     @ViewBuilder
-    private func customTabContainer(metrics: LayoutMetrics) -> some View {
+    private func customTabContainer(metrics: LayoutMetrics, obscuredByFullPlayer: Bool, lightweightMotion: Bool) -> some View {
         // Deterministic lazy-mounted tab container for iOS 16–25, Doodle theme, and wide-screen rail mode.
         ZStack {
             let railInset: CGFloat = metrics.useRail ? metrics.railWidth : 0
-            tabSlot(0, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { HomeView() }
-            if gate.showTVBoxTab {
-                tabSlot(Self.tvboxTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { TVBoxHubView() }
+            tabSlot(0, reserveBottomBar: !metrics.useRail, leadingRail: railInset, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion) { HomeView() }
+            if shell.showTVBoxTab {
+                tabSlot(Self.tvboxTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion) { TVBoxHubView() }
             }
-            tabSlot(2, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { CategoryView() }
-            if gate.showMusicTab {
-                tabSlot(Self.musicTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { MusicHomeView(isRootTab: true) }
+            tabSlot(2, reserveBottomBar: !metrics.useRail, leadingRail: railInset, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion) { CategoryView() }
+            if shell.showMusicTab {
+                tabSlot(Self.musicTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion) { MusicHomeView(isRootTab: true) }
             }
-            if gate.showNovelTab {
-                tabSlot(Self.novelTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { NovelHomeView(embedded: false) }
+            if shell.showNovelTab {
+                tabSlot(Self.novelTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion) { NovelHomeView(embedded: false) }
             }
-            tabSlot(Self.profileTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { ProfileView() }
-            tabSlot(Self.searchTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { SearchView() }
+            tabSlot(Self.profileTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion) { ProfileView() }
+            tabSlot(Self.searchTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset, obscuredByFullPlayer: obscuredByFullPlayer, lightweightMotion: lightweightMotion) { SearchView() }
         }
     }
 
     #if compiler(>=6.2)
     @available(iOS 26.0, *)
     @ViewBuilder
-    private func nativeLiquidTabView(navItems: [TabItem], playerExpanded: Bool) -> some View {
+    private func nativeLiquidTabView(navItems: [TabItem], playerExpanded: Bool, obscuredByFullPlayer: Bool) -> some View {
         let selectionBinding = Binding<Int>(
             get: { tab },
             set: { next in
@@ -337,14 +459,14 @@ struct RootTabView: View {
                 }
             }
         )
-        let showNovelMini = novelAudio.shouldShowGlobalMiniBar && !playerExpanded
-        let showMusicMini = !showNovelMini && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded
+        let showNovelMini = shell.novelShowMiniBar && !playerExpanded
+        let showMusicMini = !showNovelMini && shell.musicShowMiniBar && !playerExpanded
         let hasAccessory = showNovelMini || showMusicMini
 
         TabView(selection: selectionBinding) {
             ForEach(navItems) { item in
                 Tab(item.title, systemImage: item.symbol, value: item.id) {
-                    nativeTabStack(item.id)
+                    nativeTabStack(item.id, obscuredByFullPlayer: obscuredByFullPlayer)
                 }
             }
         }
@@ -359,11 +481,12 @@ struct RootTabView: View {
 
     @available(iOS 26.0, *)
     @ViewBuilder
-    private func nativeTabStack(_ idx: Int) -> some View {
+    private func nativeTabStack(_ idx: Int, obscuredByFullPlayer: Bool) -> some View {
         let active = tab == idx
+        let visible = active && !obscuredByFullPlayer
         Stack(
             path: $paths[idx],
-            isActive: active,
+            isActive: visible,
             hideSystemTabBar: false,
             reserveBottomBar: false,
             leadingRail: 0,
@@ -377,7 +500,7 @@ struct RootTabView: View {
         ) {
             nativeTabRootContent(idx)
         }
-        .environment(\.rootTabActive, active)
+        .environment(\.rootTabActive, visible)
         .environment(\.usesNativeLiquidTabBar, true)
     }
 
@@ -397,13 +520,22 @@ struct RootTabView: View {
     #endif
 
     @ViewBuilder
-    private func tabSlot<V: View>(_ idx: Int, reserveBottomBar: Bool, leadingRail: CGFloat, @ViewBuilder content: () -> V) -> some View {
+    private func tabSlot<V: View>(
+        _ idx: Int,
+        reserveBottomBar: Bool,
+        leadingRail: CGFloat,
+        obscuredByFullPlayer: Bool,
+        lightweightMotion: Bool,
+        @ViewBuilder content: () -> V
+    ) -> some View {
         if mountedTabs.contains(idx) || tab == idx {
             let active = tab == idx
-            let slideOffset: CGFloat = (active || reduceMotion) ? 0 : (idx == outgoingTab ? -tabDirection * 18 : tabDirection * 18)
+            let visible = active && !obscuredByFullPlayer
+            let participatesInTransition = active || idx == outgoingTab
+            let slideOffset: CGFloat = (!active && idx == outgoingTab && !lightweightMotion) ? -tabDirection * 18 : 0
             Stack(
                 path: $paths[idx],
-                isActive: active,
+                isActive: visible,
                 reserveBottomBar: reserveBottomBar,
                 leadingRail: leadingRail,
                 scrollTopTick: scrollTopTick[idx],
@@ -412,10 +544,10 @@ struct RootTabView: View {
                 },
                 content: content
             )
-                .environment(\.rootTabActive, active)
+                .environment(\.rootTabActive, visible)
                 .opacity(active ? 1 : 0)
                 .offset(x: slideOffset)
-                .animation(DS.motion(DS.continuityCapsule, reduce: reduceMotion), value: tab)
+                .animation((lightweightMotion || !participatesInTransition) ? nil : DS.continuityCapsule, value: tab)
                 .zIndex(active ? 1 : 0)
                 .allowsHitTesting(active)
                 .accessibilityHidden(!active)
@@ -536,6 +668,7 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
 
     func updateUIViewController(_ vc: ObserverVC, context: Context) {
         let becameActive = !vc.wasActive && isActive
+        let becameInactive = vc.wasActive && !isActive
         let shouldScrollTop = isActive && scrollTopTick != vc.lastScrollTopTick
         vc.wasActive = isActive
         vc.pathIsEmpty = pathIsEmpty
@@ -543,7 +676,9 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
         vc.onAtRootChange = onAtRootChange
         vc.onForceExpandDock = onForceExpandDock
         vc.onHealStalePath = onHealStalePath
-        if becameActive || (isActive && !pathIsEmpty) {
+        if becameInactive {
+            vc.deactivateForBackgroundTab()
+        } else if becameActive || (isActive && !pathIsEmpty) {
             DispatchQueue.main.async { [weak vc] in
                 vc?.syncDepth(allowHeal: becameActive)
             }
@@ -615,7 +750,17 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
             true
         }
 
+        func deactivateForBackgroundTab() {
+            dockOffsetObs?.invalidate()
+            dockOffsetObs = nil
+            trackedDockScrollView = nil
+            expandWorkItem?.cancel()
+            expandWorkItem = nil
+            didScrollAwayFromTop = false
+        }
+
         @objc private func handleScrollTouchProbe(_ pan: UIPanGestureRecognizer) {
+            guard wasActive else { return }
             guard #available(iOS 26.0, *), tabBarController != nil else { return }
             // Only rebind on touch-down (.began) so we never interrupt an in-flight UIKit scroll-minimize gesture.
             guard pan.state == .began else { return }
@@ -664,15 +809,18 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
 
         @available(iOS 26.0, *)
         private func scheduleExpandDockAtTop() {
+            guard wasActive else { return }
             expandWorkItem?.cancel()
+            let lightweight = UIAccessibility.isReduceMotionEnabled || GlassThermalMonitor.currentPrefersLightweightSurface
+            let holdSeconds: TimeInterval = lightweight ? 0.12 : 0.32
             let item = DispatchWorkItem { [weak self] in
-                guard let self, let tbc = self.tabBarController, !tbc.isTabBarHidden else { return }
-                // Drive expansion through SwiftUI's bound TabBarMinimizeBehavior (held for 320ms so the
-                // spring animation completes cleanly instead of coalescing into a 1-frame no-op).
+                guard let self, self.wasActive, let tbc = self.tabBarController, !tbc.isTabBarHidden else { return }
+                // Drive expansion through SwiftUI's bound TabBarMinimizeBehavior (held long enough for the
+                // animation to settle cleanly, or shortened under Reduce Motion / Low Power Mode).
                 self.onForceExpandDock?()
                 if tbc.tabBarMinimizeBehavior == .onScrollDown {
                     tbc.tabBarMinimizeBehavior = .never
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak tbc] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + holdSeconds) { [weak tbc] in
                         if tbc?.tabBarMinimizeBehavior == .never {
                             tbc?.tabBarMinimizeBehavior = .onScrollDown
                         }
@@ -763,7 +911,8 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
             if let sv = best?.scrollView {
                 let topY = -sv.adjustedContentInset.top
                 if sv.contentOffset.y > topY + 1 {
-                    sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: topY), animated: true)
+                    let animated = !UIAccessibility.isReduceMotionEnabled && !GlassThermalMonitor.currentPrefersLightweightSurface
+                    sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: topY), animated: animated)
                 }
             }
         }
@@ -777,7 +926,8 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.syncDepth(allowHeal: true)
+                guard let self, self.wasActive else { return }
+                self.syncDepth(allowHeal: true)
             }
         }
 
@@ -793,7 +943,8 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
         private func applyNativeTabBarHidden(_ hidden: Bool, animated: Bool) {
             if #available(iOS 18.0, *) {
                 guard let tbc = tabBarController, tbc.isTabBarHidden != hidden else { return }
-                tbc.setTabBarHidden(hidden, animated: animated)
+                let effectiveAnimated = animated && !UIAccessibility.isReduceMotionEnabled && !GlassThermalMonitor.currentPrefersLightweightSurface
+                tbc.setTabBarHidden(hidden, animated: effectiveAnimated)
             }
         }
 
@@ -894,8 +1045,11 @@ struct GlassTabBar: View {
     @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appVisualTheme) private var visualTheme
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
     @State private var capsuleStretching = false
     @State private var stretchToken = 0
+
+    private var lightweightMotion: Bool { reduceMotion || thermal.prefersLightweightSurface }
 
     private var barContent: some View {
         HStack(spacing: 10) {
@@ -917,7 +1071,7 @@ struct GlassTabBar: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
             .ymDockSurface(Capsule(style: .continuous))
-            .animation(DS.geometryMotion(DS.continuityCapsule, reduce: reduceMotion), value: selection)
+            .animation(DS.geometryMotion(DS.continuityCapsule, reduce: lightweightMotion), value: selection)
 
             if let searchTag {
                 NavSearchButton(on: selection == searchTag, size: 60) { pick(searchTag) }
@@ -942,7 +1096,7 @@ struct GlassTabBar: View {
         if i == selection {
             onReselect(i)
         } else {
-            withAnimation(DS.motion(DS.continuityCapsule, reduce: reduceMotion)) {
+            withAnimation(DS.motion(DS.continuityCapsule, reduce: lightweightMotion)) {
                 selection = i
             }
             triggerCapsuleStretch()
@@ -950,7 +1104,7 @@ struct GlassTabBar: View {
     }
 
     private func triggerCapsuleStretch() {
-        guard !reduceMotion else { return }
+        guard !lightweightMotion else { return }
         stretchToken &+= 1
         let token = stretchToken
         withAnimation(.easeOut(duration: 0.14)) { capsuleStretching = true }
@@ -975,8 +1129,10 @@ private struct NavBarItem: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appVisualTheme) private var visualTheme
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
 
     var body: some View {
+        let lightweightMotion = reduceMotion || thermal.prefersLightweightSurface
         Button(action: action) {
             VStack(spacing: 3) {
                 if let glyph = YMTabGlyph(rawValue: id) {
@@ -992,15 +1148,15 @@ private struct NavBarItem: View {
             .frame(maxWidth: .infinity).frame(height: height)
             .background {
                 if on {
-                    let stretchX: CGFloat = (stretching && !reduceMotion) ? (vertical ? 0.85 : 1.15) : 1.0
-                    let stretchY: CGFloat = (stretching && !reduceMotion) ? (vertical ? 1.15 : 0.85) : 1.0
+                    let stretchX: CGFloat = (stretching && !lightweightMotion) ? (vertical ? 0.85 : 1.15) : 1.0
+                    let stretchY: CGFloat = (stretching && !lightweightMotion) ? (vertical ? 1.15 : 0.85) : 1.0
                     let pill = Capsule(style: .continuous)
                         .fill(
                             visualTheme == .liquidGlass
                                 ? (scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
                                 : (scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07))
                         )
-                    if reduceMotion {
+                    if lightweightMotion {
                         pill.transaction { $0.animation = nil }
                     } else {
                         pill
@@ -1045,8 +1201,11 @@ struct GlassNavigationRail: View {
     @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appVisualTheme) private var visualTheme
+    @ObservedObject private var thermal = GlassThermalMonitor.shared
     @State private var capsuleStretching = false
     @State private var stretchToken = 0
+
+    private var lightweightMotion: Bool { reduceMotion || thermal.prefersLightweightSurface }
 
     private var railContent: some View {
         VStack(spacing: 12) {
@@ -1073,7 +1232,7 @@ struct GlassNavigationRail: View {
             .padding(.vertical, 6)
             .padding(.horizontal, 4)
             .ymDockSurface(RoundedRectangle(cornerRadius: 30, style: .continuous))
-            .animation(DS.geometryMotion(DS.continuityCapsule, reduce: reduceMotion), value: selection)
+            .animation(DS.geometryMotion(DS.continuityCapsule, reduce: lightweightMotion), value: selection)
             Spacer(minLength: 8)
             if searchTag != nil {
                 Color.clear.frame(height: 48)
@@ -1099,7 +1258,7 @@ struct GlassNavigationRail: View {
         if i == selection {
             onReselect(i)
         } else {
-            withAnimation(DS.motion(DS.continuityCapsule, reduce: reduceMotion)) {
+            withAnimation(DS.motion(DS.continuityCapsule, reduce: lightweightMotion)) {
                 selection = i
             }
             triggerCapsuleStretch()
@@ -1107,7 +1266,7 @@ struct GlassNavigationRail: View {
     }
 
     private func triggerCapsuleStretch() {
-        guard !reduceMotion else { return }
+        guard !lightweightMotion else { return }
         stretchToken &+= 1
         let token = stretchToken
         withAnimation(.easeOut(duration: 0.14)) { capsuleStretching = true }

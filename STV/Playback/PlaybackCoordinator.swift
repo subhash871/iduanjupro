@@ -342,10 +342,11 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             mpvInstance = m
             self.engine = m
         }
-        engineKind = self.engine.kind
+        if engineKind != self.engine.kind { engineKind = self.engine.kind }
         bindSRStats(self.engine)
         self.engine.applySuperResolution(srConfig)
-        srStats = self.engine.superResolutionStats
+        let stats = self.engine.superResolutionStats
+        if srStats != stats { srStats = stats }
     }
 
     func start() {
@@ -380,11 +381,28 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     func startTimer() {
-        guard !teardownCompleted, timer == nil else { return }
-        // One clock for both cores (AVPlayer periodic observers do not exist on MPV).
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+        guard !teardownCompleted else { return }
+        let interval: TimeInterval
+        if seekHold != nil || seekTask != nil {
+            interval = 0.25
+        } else if backgrounded || paused || readyIndex == nil {
+            interval = 1
+        } else {
+            let info = ProcessInfo.processInfo
+            let constrained = info.isLowPowerModeEnabled || info.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+            interval = constrained ? 0.5 : 0.25
         }
+        guard timer?.timeInterval != interval else { return }
+        pauseTimer()
+        let t = Timer(fire: Date().addingTimeInterval(interval), interval: interval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                self.tick()
+                // Re-evaluate power and transport changes only if tick did not stop polling.
+                if self.timer === timer { self.startTimer() }
+            }
+        }
+        t.tolerance = interval * 0.1
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -452,7 +470,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         sleepTimerTask = nil
         mediaPrefetchTask?.cancel()
         mediaPrefetchTask = nil
-        sleepMode = 0
+        if sleepMode != 0 { sleepMode = 0 }
         onSleepTriggered = nil
         save(force: true)
         pip?.delegate = nil
@@ -483,17 +501,17 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
         pip = nil
         pipIdentity = nil
-        pipActive = false
-        pipPossible = false
-        readyIndex = nil
+        if pipActive { pipActive = false }
+        if pipPossible { pipPossible = false }
+        if readyIndex != nil { readyIndex = nil }
         openedSource = nil
         openedContainer = .unknown
-        hasFirstFrame = false
-        waitingForMedia = false
-        current = nil
-        finaleEnded = false
+        if hasFirstFrame { hasFirstFrame = false }
+        if waitingForMedia { waitingForMedia = false }
+        if current != nil { current = nil }
+        if finaleEnded { finaleEnded = false }
         backgrounded = false
-        interrupted = false
+        if interrupted { interrupted = false }
         recoverInterruptedTransport = false
         continuePiP = false
         tasks.values.forEach { $0.cancel() }
@@ -501,9 +519,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         prefetchTokens.values.forEach { LocalHLSProxy.shared.release($0) }
         prefetchTokens.removeAll()
         prepared.removeAll()
-        firstFrames.removeAll()
+        if !firstFrames.isEmpty { firstFrames.removeAll() }
         thumbnails.attach(nil)
-        telemetry.prebuffer = nil
+        if telemetry.prebuffer != nil { telemetry.prebuffer = nil }
         externalSubtitles.clear()
         LibraryStore.shared.flush()
         let removedOwner = Self.activeAudioOwners.remove(ObjectIdentifier(self)) != nil
@@ -527,18 +545,25 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func adoptPreferredLine() {
         guard lines.count > 1 else { return }
         let want = PlayLinePrefs.preferred(series)
-        if let want, let i = lines.firstIndex(where: { $0.id == want || $0.name == want }) { lineIndex = i; return }
+        if let want, let i = lines.firstIndex(where: { $0.id == want || $0.name == want }) {
+            if lineIndex != i { lineIndex = i }
+            return
+        }
         // `detail.episodes` is the default line.
-        if let i = lines.firstIndex(where: { $0.episodes == detail?.episodes }) { lineIndex = i }
+        if let i = lines.firstIndex(where: { $0.episodes == detail?.episodes }), lineIndex != i { lineIndex = i }
     }
 
     /// 回看: plays a finished programme of the current channel (with a normal timeline).
     func playReplay(_ p: LiveProgram, video: HGResolvedVideo) {
-        guard channelList, let i = current, let first = video.streams.first else { notice = "这个频道不支持回看"; return }
-        replay = p
+        guard channelList, let i = current, let first = video.streams.first else {
+            if notice != "这个频道不支持回看" { notice = "这个频道不支持回看" }
+            return
+        }
+        if replay != p { replay = p }
         attempts[i] = nil
         reopen(i, streams: video.streams, chosen: first)
-        notice = "回看：\(p.title)"
+        let message = "回看：\(p.title)"
+        if notice != message { notice = message }
     }
 
     func backToLive() {
@@ -554,11 +579,11 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         prepared[i] = nil
         resolvedAt[i] = nil
         wanted[i] = nil
-        streams[i] = list
-        chosen[i] = stream
-        readyIndex = nil
-        hasFirstFrame = false
-        wantsPlayback = true
+        if streams[i] != list { streams[i] = list }
+        if chosen[i] != stream { chosen[i] = stream }
+        if readyIndex != nil { readyIndex = nil }
+        if hasFirstFrame { hasFirstFrame = false }
+        if !wantsPlayback { wantsPlayback = true }
         activate(i)
     }
 
@@ -578,19 +603,25 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             PlayLinePrefs.set(lines[index].id, for: series)
         }
         if hasFirstFrame, !isLive { carryPosition = (next, seekHold?.target ?? engine.currentTime) }
-        readyIndex = nil
-        hasFirstFrame = false
+        if readyIndex != nil { readyIndex = nil }
+        if hasFirstFrame { hasFirstFrame = false }
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
         prefetchTokens.values.forEach { LocalHLSProxy.shared.release($0) }
         prefetchTokens.removeAll()
-        prepared.removeAll(); streams.removeAll(); chosen.removeAll(); errors.removeAll(); verifyTargets.removeAll()
-        firstFrames.removeAll(); danmakuURL.removeAll(); resolvedAt.removeAll(); wanted.removeAll()
+        prepared.removeAll()
+        if !streams.isEmpty { streams.removeAll() }
+        if !chosen.isEmpty { chosen.removeAll() }
+        if !errors.isEmpty { errors.removeAll() }
+        if !verifyTargets.isEmpty { verifyTargets.removeAll() }
+        if !firstFrames.isEmpty { firstFrames.removeAll() }
+        if !danmakuURL.isEmpty { danmakuURL.removeAll() }
+        resolvedAt.removeAll(); wanted.removeAll()
         bypassProxy.removeAll()
-        lineIndex = index
+        if lineIndex != index { lineIndex = index }
         if next != i { attempts[next] = attempts.removeValue(forKey: i) }
-        current = next
-        wantsPlayback = true
+        if current != next { current = next }
+        if !wantsPlayback { wantsPlayback = true }
         activate(next)
     }
 

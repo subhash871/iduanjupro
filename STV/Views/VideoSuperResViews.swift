@@ -22,7 +22,10 @@ struct VideoSuperResPopover: View {
     }
 
     private var headerStatusText: String {
-        trimmedStatusSummary.isEmpty ? config.preset.shortLabel : trimmedStatusSummary
+        if stats.thermalThrottled {
+            return "温控节能 · \(stats.activePreset.shortLabel)"
+        }
+        return trimmedStatusSummary.isEmpty ? config.preset.shortLabel : trimmedStatusSummary
     }
 
     private var isPresetEnabled: Bool {
@@ -240,23 +243,38 @@ struct VideoSuperResPopover: View {
             }
 
             if stats.thermalThrottled {
-                HStack(spacing: 6) {
+                let stepDownDetail: String? = (config.preset != .off && stats.activePreset != config.preset)
+                    ? "已由 \(config.preset.shortLabel) 自动降档至 \(stats.activePreset.shortLabel)（低电量或设备发热时自动保护）"
+                    : nil
+                HStack(alignment: .top, spacing: 7) {
                     Image(systemName: "flame.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(STVTheme.accentWarm)
-                    Text("设备温控触发，已自动降档保障流畅帧率")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(STVTheme.accentWarm)
-                        .lineLimit(2)
+                        .padding(.top, 1.5)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("温控节能中 · 已自动降档保护发热")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(STVTheme.accentWarm)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        if let stepDownDetail {
+                            Text(stepDownDetail)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(STVTheme.accentWarm.opacity(0.86))
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(STVTheme.warmSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(STVTheme.accentWarm.opacity(0.32), lineWidth: 0.6)
+                        .strokeBorder(STVTheme.accentWarm.opacity(0.42), lineWidth: 0.85)
                 )
+                .accessibilityIdentifier("player.sr.thermalBadge")
             }
 
             if !stats.shaderNames.isEmpty {
@@ -661,14 +679,18 @@ struct VideoSplitCompareOverlay: View {
             let dividerX = width * CGFloat(clampedPosition)
 
             ZStack(alignment: .top) {
-                // 1. Luminous 1.5pt vertical hairline (strictly non-hit-testing)
-                Rectangle()
-                    .fill(Color.white.opacity(0.92))
-                    .frame(width: 1.5, height: height)
-                    .shadow(color: .black.opacity(0.70), radius: 4, x: 0, y: 0)
-                    .shadow(color: .white.opacity(0.32), radius: 6, x: 0, y: 0)
-                    .offset(x: dividerX - width * 0.5)
-                    .allowsHitTesting(false)
+                // 1. High-contrast 1.5pt luminous vertical hairline framed by 1pt dark edge
+                // (avoids dual offscreen CoreAnimation shadow passes over live 60fps Metal video)
+                ZStack {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.55))
+                        .frame(width: 3.5, height: height)
+                    Rectangle()
+                        .fill(Color.white.opacity(0.94))
+                        .frame(width: 1.5, height: height)
+                }
+                .offset(x: dividerX - width * 0.5)
+                .allowsHitTesting(false)
 
                 // 2. Top floating side badges (strictly non-hit-testing)
                 HStack(alignment: .top, spacing: 10) {
@@ -730,8 +752,7 @@ struct VideoSplitCompareOverlay: View {
             .padding(.horizontal, 11)
             .frame(height: 26)
             .liquidGlassCapsule(tone: .clear, onMedia: true)
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7))
-            .shadow(color: .black.opacity(0.32), radius: 6, y: 2)
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 1))
             .accessibilityIdentifier("player.sr.splitOriginalBadge")
     }
 
@@ -749,8 +770,7 @@ struct VideoSplitCompareOverlay: View {
             .frame(height: 26)
             .background(PlayerPalette.signalSoft.opacity(0.65), in: Capsule())
             .liquidGlassCapsule(tone: .clear, onMedia: true)
-            .overlay(Capsule().strokeBorder(PlayerPalette.signal.opacity(0.55), lineWidth: 0.85))
-            .shadow(color: .black.opacity(0.34), radius: 6, y: 2)
+            .overlay(Capsule().strokeBorder(PlayerPalette.signal.opacity(0.65), lineWidth: 1))
             .accessibilityIdentifier("player.sr.splitEnhancedBadge")
 
             if !trimmedSummary.isEmpty {
@@ -785,7 +805,7 @@ struct VideoSplitCompareOverlay: View {
                 lineWidth: dragActive ? 1.6 : 1.15
             )
         )
-        .shadow(color: .black.opacity(0.45), radius: dragActive ? 10 : 6, y: 2)
+        .shadow(color: .black.opacity(0.35), radius: 4, y: 1.5)
         .scaleEffect((dragActive && !reduceMotion) ? 1.08 : 1.0)
         .animation(DS.motion(DS.press, reduce: reduceMotion), value: dragActive)
     }
@@ -810,8 +830,7 @@ struct VideoSplitCompareOverlay: View {
             .padding(.horizontal, 14)
             .frame(height: 34)
             .liquidGlassCapsule(tone: .clear, interactive: true, onMedia: true)
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
-            .shadow(color: .black.opacity(0.36), radius: 10, y: 3)
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(PressScale())
@@ -856,6 +875,11 @@ struct VideoSRBadgePill: View {
     let onTap: () -> Void
 
     private var labelText: String {
+        if stats.thermalThrottled {
+            return stats.isActiveOnCurrentFrame
+                ? "\(stats.activePreset.shortLabel) · 温控"
+                : "原画 · 温控"
+        }
         if stats.isActiveOnCurrentFrame {
             let factor = stats.scaleFactor.isFinite ? max(1.0, stats.scaleFactor) : 1.0
             return "\(stats.activePreset.shortLabel) \(String(format: "%.1f×", factor))"
@@ -864,6 +888,7 @@ struct VideoSRBadgePill: View {
     }
 
     var body: some View {
+        let throttled = stats.thermalThrottled
         let active = stats.isActiveOnCurrentFrame
         let armed = !active && preset != .off
 
@@ -872,46 +897,51 @@ struct VideoSRBadgePill: View {
             onTap()
         } label: {
             HStack(spacing: 4.5) {
-                Image(systemName: "sparkles")
+                Image(systemName: throttled ? "flame.fill" : "sparkles")
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(
-                        active
-                            ? PlayerPalette.signal
-                            : (armed ? PlayerPalette.signal.opacity(0.85) : .white.opacity(0.76))
+                        throttled
+                            ? STVTheme.accentWarm
+                            : (active
+                                ? PlayerPalette.signal
+                                : (armed ? PlayerPalette.signal.opacity(0.85) : .white.opacity(0.76)))
                     )
 
                 Text(labelText)
-                    .font(.system(size: 11.5, weight: .semibold, design: active ? .monospaced : .default).monospacedDigit())
+                    .font(.system(size: 11.5, weight: .semibold, design: (active && !throttled) ? .monospaced : .default).monospacedDigit())
                     .foregroundStyle(
-                        active
-                            ? PlayerPalette.signal
-                            : (armed ? PlayerPalette.ivory.opacity(0.92) : .white.opacity(0.82))
+                        throttled
+                            ? STVTheme.accentWarm
+                            : (active
+                                ? PlayerPalette.signal
+                                : (armed ? PlayerPalette.ivory.opacity(0.92) : .white.opacity(0.82)))
                     )
                     .lineLimit(1)
-
-                if active && stats.thermalThrottled {
-                    Circle()
-                        .fill(STVTheme.accentWarm)
-                        .frame(width: 5, height: 5)
-                }
             }
             .padding(.horizontal, 10)
             .frame(height: 28)
-            .background(active ? PlayerPalette.signalSoft.opacity(0.65) : .clear, in: Capsule())
+            .background(
+                throttled
+                    ? STVTheme.warmSoft.opacity(0.78)
+                    : (active ? PlayerPalette.signalSoft.opacity(0.65) : .clear),
+                in: Capsule()
+            )
             .liquidGlassCapsule(tone: .clear, interactive: true, onMedia: true)
             .overlay(
                 Capsule().strokeBorder(
-                    active
-                        ? PlayerPalette.signal.opacity(0.58)
-                        : (armed ? PlayerPalette.signal.opacity(0.28) : Color.white.opacity(0.14)),
-                    lineWidth: active ? 0.85 : 0.6
+                    throttled
+                        ? STVTheme.accentWarm.opacity(0.62)
+                        : (active
+                            ? PlayerPalette.signal.opacity(0.58)
+                            : (armed ? PlayerPalette.signal.opacity(0.28) : Color.white.opacity(0.14))),
+                    lineWidth: (throttled || active) ? 0.9 : 0.6
                 )
             )
             .contentShape(Capsule())
         }
         .buttonStyle(PressScale())
         .environment(\.colorScheme, .dark)
-        .accessibilityLabel("实时超分 \(labelText)")
+        .accessibilityLabel(throttled ? "实时超分 温控节能降档 \(labelText)" : "实时超分 \(labelText)")
         .accessibilityIdentifier("player.sr.badge")
     }
 }

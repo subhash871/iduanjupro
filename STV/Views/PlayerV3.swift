@@ -24,6 +24,7 @@ struct PlayerTechStrip: View {
             HStack(spacing: 6) {
                 Text(parts.joined(separator: " · "))
                     .minimumScaleFactor(0.84)
+                    .truncationMode(.tail)
                 if !landscape && !tech.engine.isEmpty { Text(tech.engine).accessibilityIdentifier("player.engine").opacity(0.7) }
                 if !landscape && tech.network > 0 { Text(PlayerTech.speed(tech.network)).monospacedDigit() }
                 if !tech.srSummary.isEmpty {
@@ -44,7 +45,7 @@ struct PlayerTechStrip: View {
             }
             .font(.system(size: 11, weight: .medium)).tracking(0.3).foregroundStyle(.white.opacity(0.55))
             .lineLimit(1)
-            .fixedSize(horizontal: landscape || tech.srSummary.isEmpty, vertical: true)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, landscape ? 0 : 12)
             .shadow(color: .black.opacity(0.4), radius: 2)
             .accessibilityElement(children: .combine).accessibilityIdentifier("player.tech")
@@ -115,21 +116,44 @@ struct PlayerCenterControls: View {
     }
 }
 
+private struct PlayerSpinningArc: View {
+    let lineWidth: CGFloat
+    @State private var spin = false
+
+    var body: some View {
+        Circle().trim(from: 0, to: 0.28).stroke(.white, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+            .rotationEffect(.degrees(spin ? 360 : 0))
+            .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: spin)
+            .onAppear { spin = true }
+            .onDisappear { spin = false }
+    }
+}
+
 private struct PlayerBufferRing: View {
     @ObservedObject var clock: PlaybackClock
     let loading: Bool
-    @State private var spin = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
     var body: some View {
         let s = clock.sample
         let buffered = s.duration > 0 ? min(1, s.bufferedUntil / s.duration) : 0
-        if loading {
-            Circle().trim(from: 0, to: 0.28).stroke(.white, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                .rotationEffect(.degrees(spin ? 360 : 0))
-                .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: spin)
-                .onAppear { spin = true }.onDisappear { spin = false }
-        } else {
-            Circle().trim(from: 0, to: buffered).stroke(.white.opacity(0.75), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                .rotationEffect(.degrees(-90))
+        Group {
+            if loading {
+                if reduceMotion || lowPower {
+                    Circle().trim(from: 0, to: 0.72).stroke(.white.opacity(0.85), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                } else {
+                    PlayerSpinningArc(lineWidth: 2)
+                }
+            } else {
+                Circle().trim(from: 0, to: buffered).stroke(.white.opacity(0.75), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+        }
+        .onAppear { lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
     }
 }
@@ -137,17 +161,27 @@ private struct PlayerBufferRing: View {
 /// Loading indicator shown while an episode is being opened.
 struct PlayerLoading: View {
     var text = "正在载入"
-    @State private var spin = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
     var body: some View {
         VStack(spacing: 10) {
-            Circle().trim(from: 0, to: 0.28).stroke(.white, style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-                .frame(width: 34, height: 34)
-                .rotationEffect(.degrees(spin ? 360 : 0))
-                .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: spin)
+            Group {
+                if reduceMotion || lowPower {
+                    Circle().trim(from: 0, to: 0.72).stroke(.white.opacity(0.85), style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                } else {
+                    PlayerSpinningArc(lineWidth: 2.4)
+                }
+            }
+            .frame(width: 34, height: 34)
             Text(text).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.8))
         }
         .shadow(color: .black.opacity(0.5), radius: 6)
-        .onAppear { spin = true }
+        .onAppear { lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         .accessibilityElement(children: .combine)
     }
 }
@@ -356,28 +390,24 @@ struct PlayerPortraitDock: View {
     }
 }
 
-/// Landscape: labelled glass capsules that adaptively tighten and scroll on compact screens so chips never clip.
+/// Landscape: compact glass capsules inside an overflow-proof horizontal scroll strip.
 struct PlayerActionChips: View {
     let actions: [PlayerAction]
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            chipRow(compact: false)
-            chipRow(compact: true)
-            ScrollView(.horizontal, showsIndicators: false) {
-                chipRow(compact: true)
-                    .padding(.vertical, 2)
+        ScrollView(.horizontal, showsIndicators: false) {
+            LiquidGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(actions) { PlayerChip(action: $0, compact: true) }
+                }
             }
-            .compatScrollBounceBasedOnSize(axes: .horizontal)
+            .padding(.vertical, 2)
         }
-    }
-
-    private func chipRow(compact: Bool) -> some View {
-        LiquidGlassGroup(spacing: compact ? 6 : 8) {
-            HStack(spacing: compact ? 6 : 8) {
-                ForEach(actions) { PlayerChip(action: $0, compact: compact) }
-            }
-        }
+        .compatScrollBounceBasedOnSize(axes: .horizontal)
+        .compatDefaultScrollAnchor(.trailing)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
+        .frame(height: 38)
+        .clipped()
     }
 }
 

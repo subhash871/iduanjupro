@@ -77,28 +77,48 @@ protocol SiteProvider: Sendable {
 enum Sites {
     static let builtinSites: [DramaSource] = []
     /// Enabled video/shortdrama plugins + 采集站 (no built-in third-party sites).
-    static var all: [DramaSource] { PluginStore.videoSources() + CMSStore.sources() }
+    static var all: [DramaSource] {
+        var sources = PluginStore.videoSources()
+        let cms = CMSStore.sources()
+        if sources.isEmpty { return cms }
+        sources.append(contentsOf: cms)
+        return sources
+    }
+
+    // Lazy per-site instances keep immutable category arrays out of repeated lookups.
+    private static let jable: SiteProvider = JableProvider()
+    private static let missav: SiteProvider = MissAVProvider()
+    private static let hanime1: SiteProvider = Hanime1Provider()
+    private static let supjav: SiteProvider = SupJavProvider()
+    private static let eporner: SiteProvider = EpornerProvider()
+    private static let xvideos: SiteProvider = XVProvider(source: .xvideos)
+    private static let xnxx: SiteProvider = XVProvider(source: .xnxx)
+    private static let pornhub: SiteProvider = PornhubProvider()
+    private static let youporn: SiteProvider = YouPornProvider()
+    private static let redtube: SiteProvider = RedTubeProvider()
+    private static let hqporner: SiteProvider = HQPornerProvider()
+    private static let telegram: SiteProvider = TGVideoProvider()
+
     static func provider(_ s: DramaSource) -> SiteProvider? {
-        if s.pluginID != nil { return JSVideoProvider(source: s) }
+        if s.rawValue.hasPrefix("p.") { return JSVideoProvider(source: s) }
         if let k = s.cmsKey { return CMSStore.site(k).map { MacCMSProvider(source: s, site: $0) } }
         if let u = s.tvboxUID { return TVBoxProvider(source: s, uid: u) }
         if let u = s.tvboxLiveUID { return TVBoxLiveProvider(source: s, uid: u) }
-        let p: SiteProvider?
         switch s {
-        case .jable: p = JableProvider()
-        case .missav: p = MissAVProvider()
-        case .hanime1: p = Hanime1Provider()
-        case .supjav: p = SupJavProvider()
-        case .eporner: p = EpornerProvider()
-        case .xvideos, .xnxx: p = XVProvider(source: s)
-        case .pornhub: p = PornhubProvider()
-        case .youporn: p = YouPornProvider()
-        case .redtube: p = RedTubeProvider()
-        case .hqporner: p = HQPornerProvider()
-        case .telegram: p = TGVideoProvider()
-        default: p = nil
+        case .jable: return jable
+        case .missav: return missav
+        case .hanime1: return hanime1
+        case .supjav: return supjav
+        case .eporner: return eporner
+        case .xvideos: return xvideos
+        case .xnxx: return xnxx
+        case .pornhub: return pornhub
+        case .youporn: return youporn
+        case .redtube: return redtube
+        case .hqporner: return hqporner
+        case .telegram: return telegram
+        default: return nil
         }
-        return p
     }
 }
 
@@ -134,6 +154,8 @@ actor SiteHTTP {
     /// `protocolClasses` lets unit tests stub the network while keeping the real cookie jar.
     init(protocolClasses: [AnyClass]? = nil) {
         let c = URLSessionConfiguration.default
+        c.httpMaximumConnectionsPerHost = 6
+        c.waitsForConnectivity = false
         c.timeoutIntervalForRequest = 12
         c.httpCookieStorage = .shared
         c.httpShouldSetCookies = true
@@ -165,7 +187,7 @@ actor SiteHTTP {
             if let (t, s) = cache[url], Date().timeIntervalSince(t) < ttl { return Response(base: base, url: url, text: s) }
             if webFetch.contains(source), let text = await CFSolverHook.fetch(source, url),
                !Self.looksLikeChallenge(status: 200, headers: [:], body: text) {
-                cache[url] = (Date(), text)
+                remember(text, for: url)
                 return Response(base: base, url: url, text: text)
             }
             do {
@@ -178,8 +200,7 @@ actor SiteHTTP {
                 }
                 guard (200..<300).contains(status) else { last = ProviderError.upstream("HTTP \(status)"); continue }
                 preferred[source] = base
-                cache[url] = (Date(), text)
-                if cache.count > 80 { cache.removeAll() }
+                remember(text, for: url)
                 return Response(base: base, url: url, text: text)
             } catch {
                 last = error
@@ -205,13 +226,13 @@ actor SiteHTTP {
            (200..<300).contains(status), !Self.looksLikeChallenge(status: status, headers: hdrs, body: text) {
             SiteLog.add("[\(source.label)] 后台验证后 App 请求成功 \(url)")
             preferred[source] = base
-            cache[url] = (Date(), text)
+            remember(text, for: url)
             return Response(base: base, url: url, text: text)
         }
         if let text = await CFSolverHook.fetch(source, url), !Self.looksLikeChallenge(status: 200, headers: [:], body: text) {
             SiteLog.add("[\(source.label)] URLSession 仍被拦，改用 WebView 取页面 \(url)")
             webFetch.insert(source)
-            cache[url] = (Date(), text)
+            remember(text, for: url)
             return Response(base: base, url: url, text: text)
         }
         SiteLog.add("[\(source.label)] 后台验证后仍被拦截 \(url)")
@@ -267,7 +288,15 @@ actor SiteHTTP {
         return String(decoding: d.prefix(65_536), as: UTF8.self)
     }
 
-    func clearPreferred() { preferred = [:]; cache = [:] }
+    private func remember(_ text: String, for url: String) {
+        cache[url] = (Date(), text)
+        if cache.count > 80, let oldest = cache.min(by: { $0.value.0 < $1.value.0 }) {
+            cache[oldest.key] = nil
+        }
+    }
+
+    func clearPages() { cache.removeAll() }
+    func clearPreferred() { preferred = [:]; clearPages() }
 }
 
 /// DEBUG-only offline fixtures for simulator tests when the Mac cannot reach the sites:

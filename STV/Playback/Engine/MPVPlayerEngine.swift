@@ -41,7 +41,7 @@ final class MPVMetalView: UIView {
         backgroundColor = .black
         isUserInteractionEnabled = false
         contentMode = .scaleAspectFit
-        metalLayer.contentsScale = UIScreen.main.scale
+        metalLayer.contentsScale = min(UIScreen.main.scale, 2.0)
         metalLayer.contentsGravity = .resizeAspect
         metalLayer.wantsExtendedDynamicRangeContent = false
     }
@@ -58,7 +58,7 @@ final class MPVMetalView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = window?.screen.scale ?? UIScreen.main.scale
+        let scale = min(window?.screen.scale ?? UIScreen.main.scale, 2.0)
         let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
         guard size.width > 1, size.height > 1 else { return }
         CATransaction.begin()
@@ -256,11 +256,13 @@ final class MPVMetalView: UIView {
 
     private func observeAppLifecycle() {
         let nc = NotificationCenter.default
-        lifecycleObservers.append(
-            nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refreshSuperResolution() }
-            }
-        )
+        for name in [ProcessInfo.thermalStateDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+            lifecycleObservers.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refreshSuperResolution() }
+                }
+            )
+        }
         lifecycleObservers.append(
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.handleDidEnterBackground() }
@@ -350,11 +352,21 @@ final class MPVMetalView: UIView {
         // Enable native HDR / Dolby Vision colorspace hint (libdovi parses Profile 5/7/8 RPU).
         setOpt("target-colorspace-hint", "yes")
         setOpt("tone-mapping", "auto")
-        setOpt("scale", "ewa_lanczossharp")
-        setOpt("dscale", "mitchell")
-        setOpt("cscale", "ewa_lanczos")
-        setOpt("correct-downscaling", "yes")
-        setOpt("sigmoid-upscaling", "yes")
+        setOpt("scale", "spline36")
+        setOpt("dscale", "bilinear")
+        setOpt("cscale", "bilinear")
+        setOpt("correct-downscaling", "no")
+        setOpt("sigmoid-upscaling", "no")
+        setOpt("dither-depth", "no")
+        setOpt("deband", "no")
+        setOpt("vd-lavc-threads", "4")
+        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let directory = caches.appendingPathComponent("stv-mpv-shader-cache", isDirectory: true)
+            if (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil {
+                setOpt("gpu-shader-cache", "yes")
+                setOpt("gpu-shader-cache-dir", directory.path)
+            }
+        }
         // Audio: AudioUnit output with FFmpeg decoding DTS / DTS-HD / TrueHD / AC3 / E-AC3.
         // Pin `video-sync=audio` + `autosync=30` + `audio-stream-silence=yes` to prevent cumulative A/V drift
         // across multi-hour playback, AudioUnit jitter, or HLS segment discontinuities.
@@ -368,8 +380,8 @@ final class MPVMetalView: UIView {
         setOpt("keep-open", "yes")
         setOpt("pause", "yes")
         setOpt("sub-auto", "fuzzy")
-        setOpt("demuxer-max-bytes", "96MiB")
-        setOpt("demuxer-max-back-bytes", "24MiB")
+        setOpt("demuxer-max-bytes", "48MiB")
+        setOpt("demuxer-max-back-bytes", "12MiB")
         setOpt("demuxer-seekable-cache", "yes")
         // Bound startup probing while leaving room for delayed keyframes.
         setOpt("demuxer-lavf-analyzeduration", "2.0")
@@ -377,7 +389,7 @@ final class MPVMetalView: UIView {
         setOpt("demuxer-lavf-o", "allowed_extensions=ALL")
         setOpt("cache-pause-initial", "no")
         setOpt("cache-pause-wait", "0.6")
-        setOpt("demuxer-readahead-secs", "45")
+        setOpt("demuxer-readahead-secs", "25")
         setOpt("hls-bitrate", "max")
         setOpt("network-timeout", "10")
         setOpt("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3")
@@ -1024,7 +1036,7 @@ final class MPVMetalView: UIView {
         let output = hostView.hasValidDrawableSize ? hostView.currentDrawableSize : osd
         let config = activeSRConfig
         let hdr = detectedHDR
-        let thermal = ProcessInfo.processInfo.thermalState
+        let thermal = VideoSRShaderManager.effectiveThermalState(ProcessInfo.processInfo.thermalState)
         let fill = self.fill
         // Keep shader file I/O and libmpv writes serialized with VO recovery. A new request,
         // stop, or shutdown invalidates pending work before the handle can be destroyed.
@@ -1052,9 +1064,13 @@ final class MPVMetalView: UIView {
                 }
                 let rcas = urls.contains { $0.lastPathComponent.lowercased().contains("rcas") }
                 let sharpen = active && !rcas ? min(1, max(0, config.sharpenStrength)) * 0.2 : 0
-                _ = mpv_set_property_string(handle, "deband", active && config.debandEnabled ? "yes" : "no")
                 _ = mpv_set_property_string(handle, "sharpen", String(sharpen))
             }
+            // Power changes can affect scaling even when both shader lists are empty.
+            let cleanup = urls.contains { $0.lastPathComponent.hasPrefix("Deband_Deblock") }
+            let deband = active && config.debandEnabled && !cleanup && thermal == .nominal
+            _ = mpv_set_property_string(handle, "deband", deband ? "yes" : "no")
+            _ = mpv_set_property_string(handle, "scale", active || thermal != .nominal ? "bilinear" : "spline36")
             var stats = VideoSRRuntimeStats()
             stats.activePreset = active ? decision.effectivePreset : .off
             stats.isActiveOnCurrentFrame = active
