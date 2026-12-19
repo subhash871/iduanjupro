@@ -127,7 +127,7 @@ extension SuperResolutionAndAcceleratorTests {
     }
 
     @MainActor
-    func testMPVPresentsFramesThroughViewportChanges() async throws {
+    func testMPVKeepsProducingDrawablesThroughViewportChanges() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Simulator has no Metal device") }
         let engine = try MPVPlayerEngine()
         defer { engine.shutdown() }
@@ -161,6 +161,7 @@ extension SuperResolutionAndAcceleratorTests {
         #endif
         let metal = (surface as? MPVMetalView)?.metalLayer
         let drawable = metal?.drawableSize
+        var lastConfirmation: UInt64 = 0
         // Portrait, fullscreen, narrower drawer layout, drawer dismissal, back to portrait.
         for size in [CGSize(width: 180, height: 320), CGSize(width: 320, height: 180),
                      CGSize(width: 216, height: 180), CGSize(width: 320, height: 180), CGSize(width: 180, height: 320)] {
@@ -175,7 +176,8 @@ extension SuperResolutionAndAcceleratorTests {
                 try await Task.sleep(for: .milliseconds(50))
                 guard engine.currentTime > before + 0.3, engine.hasRenderedFrame, engine.isVideoSurfaceHealthy else { continue }
                 if let metal {
-                    visible = metal.frames.pending == nil && metal.drawableSize == drawable
+                    visible = metal.frames.pending == nil && metal.frames.lastConfirmation > lastConfirmation
+                        && metal.drawableSize == drawable
                 } else if let item, let layer = surface.layer as? AVPlayerLayer,
                           layer.player?.currentItem === item, layer.isReadyForDisplay, layer.videoRect.intersects(surface.bounds),
                           let buffer = output.copyPixelBuffer(forItemTime: item.currentTime(), itemTimeForDisplay: nil) {
@@ -183,9 +185,12 @@ extension SuperResolutionAndAcceleratorTests {
                 }
             } while !visible && Date() < deadline
             XCTAssertTrue(surface.superview === host)
+            XCTAssertTrue(surface.window === window)
+            XCTAssertTrue(surface.convert(surface.bounds, to: window).intersects(window.bounds))
             XCTAssertEqual(surface.frame, host.bounds)
             XCTAssertTrue(visible, "\(engine.kind): no new video at \(size), time=\(engine.currentTime), size=\(engine.presentationSize)")
             guard visible else { return }
+            if let metal { lastConfirmation = metal.frames.lastConfirmation }
             #if DEBUG
             if let mpv = engine as? MPVPlayerEngine {
                 if let baseline {

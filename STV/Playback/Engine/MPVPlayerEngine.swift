@@ -5,8 +5,7 @@ import Metal
 import QuartzCore
 import UIKit
 
-/// The render thread acquires drawables, but only a Metal presentation confirms that the
-/// new viewport actually got a frame. Ask for a receipt on resize, not on every frame.
+/// Track a new frame on each resize. On device, wait for an actual Metal presentation.
 final class MPVFrameMonitor: @unchecked Sendable {
     private let lock = NSLock()
     private var requested: UInt64 = 0
@@ -21,6 +20,7 @@ final class MPVFrameMonitor: @unchecked Sendable {
     }
 
     var pending: UInt64? { lock.withLock { requested == confirmed ? nil : requested } }
+    var lastConfirmation: UInt64 { lock.withLock { confirmed } }
 
     func confirm(_ revision: UInt64) {
         lock.withLock { confirmed = max(confirmed, revision) }
@@ -41,9 +41,17 @@ final class MPVMetalLayer: CAMetalLayer {
         let revision = frames.pending
         let drawable = super.nextDrawable()
         if let drawable, let revision {
+            #if targetEnvironment(simulator)
+            // Simulator has no presentedTime/addPresentedHandler. This confirms a usable
+            // render target only. The UI screenshot test checks the composited picture.
+            if drawable.texture.width > 1, drawable.texture.height > 1 {
+                frames.confirm(revision)
+            }
+            #else
             drawable.addPresentedHandler { [frames] presented in
                 if presented.presentedTime > 0 { frames.confirm(revision) }
             }
+            #endif
         }
         return drawable
     }
