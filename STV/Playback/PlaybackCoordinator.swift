@@ -104,6 +104,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     static let rateSteps: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
 
     let series: HGSeries
+    var prefersPortraitVideo: Bool {
+        series.orientation == "portrait" || (!series.source.isLongVideo && series.orientation != "landscape")
+    }
     @Published var detail: HGSeriesDetail?
     @Published var current: Int?
     @Published var readyIndex: Int?
@@ -202,7 +205,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var mpv: MPVPlayerEngine? {
         if !mpvInitAttempted {
             mpvInitAttempted = true
-            do { mpvInstance = try MPVPlayerEngine() } catch {
+            do { mpvInstance = try MPVPlayerEngine(prefersPortraitVideo: prefersPortraitVideo) } catch {
                 #if DEBUG
                 NSLog("%@", "[STV] MPVKit unavailable: \(error)")
                 #endif
@@ -362,7 +365,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let preferred = PlayerEngineSettings.preferred
         if suppliedEngine == nil,
            preferred == .mpv || (preferred == .auto && PlayerEngineSettings.shouldPreferMPVForSuperResolution(srConfig)),
-           let m = try? MPVPlayerEngine() {
+           let m = try? MPVPlayerEngine(prefersPortraitVideo: prefersPortraitVideo) {
             mpvInitAttempted = true
             mpvInstance = m
             self.engine = m

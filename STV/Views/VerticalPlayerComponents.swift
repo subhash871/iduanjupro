@@ -60,8 +60,7 @@ struct PosterBackdrop: View {
     }
 }
 
-/// Hosts the active core's video surface (AetherPlayerView or an AVPlayerLayer view); swapped when an
-/// episode falls back from AetherEngine to AVPlayer.
+/// Both engines own their surface. A SwiftUI update can change its viewport without changing its owner.
 struct PlayerLayerView: UIViewRepresentable {
     let coordinator: PlaybackCoordinator
     var fill: Bool = false
@@ -69,8 +68,6 @@ struct PlayerLayerView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PlayerRenderHost {
         let view = PlayerRenderHost()
-        view.backgroundColor = .black
-        view.isUserInteractionEnabled = false
         mount(in: view)
         return view
     }
@@ -78,59 +75,107 @@ struct PlayerLayerView: UIViewRepresentable {
     func updateUIView(_ view: PlayerRenderHost, context: Context) { mount(in: view) }
 
     static func dismantleUIView(_ view: PlayerRenderHost, coordinator: ()) {
-        view.renderSurface = nil
-        view.subviews.forEach { $0.removeFromSuperview() }
+        view.unmount()
     }
 
     private func mount(in container: PlayerRenderHost) {
-        guard !coordinator.isExitingOrTornDown else { return }
+        guard !coordinator.isExitingOrTornDown, coordinator.engine.kind == engine else { return }
         if coordinator.fill != fill { coordinator.fill = fill }
-        let surface = coordinator.engine.surface
-        surface.isHidden = false
-        surface.alpha = 1
-        container.renderSurface = surface
-        guard surface.superview !== container else {
-            if surface.frame != container.bounds { surface.frame = container.bounds }
-            container.setNeedsLayout()
-            return
-        }
-        container.subviews.forEach { $0.removeFromSuperview() }
-        surface.frame = container.bounds
-        surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        container.addSubview(surface)
+        container.mount(coordinator.engine.surface, owner: coordinator)
     }
 }
 
 /// Pins the engine's *actual* UIView to the viewport on every native layout, including rotation.
 /// The Debug-only accessibility probe reads that render surface and its hosted video layers, not a SwiftUI wrapper.
 final class PlayerRenderHost: UIView {
-    weak var renderSurface: UIView?
+    private(set) weak var renderSurface: UIView?
+    private weak var owner: PlaybackCoordinator?
+    private weak var transferredSurface: UIView?
+
     override init(frame: CGRect) {
         super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        clipsToBounds = true
+        autoresizesSubviews = false
         #if DEBUG
         isAccessibilityElement = true
         accessibilityIdentifier = "player.renderSurface"
         #endif
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func mount(_ surface: UIView, owner: PlaybackCoordinator) {
+        guard !owner.isExitingOrTornDown, owner.engine.surface === surface else { return }
+        // A retiring SwiftUI view can still receive updateUIView after a replacement took over.
+        if transferredSurface === surface, surface.superview is PlayerRenderHost { return }
+        transferredSurface = nil
+        if renderSurface !== surface {
+            unmount()
+            self.owner = owner
+            renderSurface = surface
+        }
+        // In makeUIView the replacement host usually has zero bounds and no window.
+        // Leave the previous host displaying the frame until this one can take over.
+        if surface.superview !== self || surface.frame != bounds || surface.isHidden || surface.alpha != 1 {
+            setNeedsLayout()
+        }
+    }
+
+    func unmount() {
+        let surface = renderSurface
+        renderSurface = nil
+        owner = nil
+        if let surface, surface.superview === self { surface.removeFromSuperview() }
+    }
+
+    override func willRemoveSubview(_ subview: UIView) {
+        super.willRemoveSubview(subview)
+        if subview === renderSurface { setNeedsLayout() }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { setNeedsLayout() }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard let surface = renderSurface else { return }
+        guard let surface = renderSurface, let owner, !owner.isExitingOrTornDown,
+              owner.engine.surface === surface, window != nil,
+              bounds.width.isFinite, bounds.height.isFinite, bounds.width > 1, bounds.height > 1 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        UIView.performWithoutAnimation { surface.frame = bounds; surface.layoutIfNeeded() }
+        UIView.performWithoutAnimation {
+            if surface.superview !== self {
+                // Retired hosts may still receive layoutSubviews during the transition.
+                // Revoke their layout authority before moving the one real video surface.
+                if let previous = surface.superview as? PlayerRenderHost {
+                    previous.transferredSurface = surface
+                    previous.renderSurface = nil
+                    previous.owner = nil
+                }
+                surface.autoresizingMask = []
+                addSubview(surface)
+            }
+            if surface.isHidden { surface.isHidden = false }
+            if surface.alpha != 1 { surface.alpha = 1 }
+            if surface.frame != bounds { surface.frame = bounds }
+            surface.layoutIfNeeded()
+        }
         CATransaction.commit()
     }
     #if DEBUG
     override var accessibilityValue: String? {
         get {
-            guard let surface = renderSurface, let window else { return "unmounted" }
+            guard let surface = renderSurface, surface.superview === self, let window else { return "unmounted" }
             var values = ["surface": NSCoder.string(for: surface.convert(surface.bounds, to: window)),
                           "surfaceBounds": NSCoder.string(for: surface.bounds)]
             func visit(_ layer: CALayer, _ path: String) {
-                if layer is AVPlayerLayer || layer is AVSampleBufferDisplayLayer {
+                if layer is AVPlayerLayer || layer is AVSampleBufferDisplayLayer || layer is CAMetalLayer {
                     values[path] = NSCoder.string(for: layer.convert(layer.bounds, to: window.layer))
                     if let av = layer as? AVPlayerLayer { values[path + ".videoRect"] = NSCoder.string(for: av.videoRect) }
+                    if let metal = layer as? CAMetalLayer { values[path + ".drawable"] = NSCoder.string(for: metal.drawableSize) }
                 }
                 for (i, child) in (layer.sublayers ?? []).enumerated() { visit(child, path + ".\(i)") }
             }
@@ -418,7 +463,7 @@ struct EpisodeFeed18<Stage: View>: View {
     let pageSize: CGSize
     let feed: FeedOffset
     let isScrollDisabled: Bool
-    @Binding var feedSettled: Bool
+    @Binding var dragViewport: CGSize?
     let onSelect: (Int) -> Void
     let onSettledCheck: () -> Void
     @ViewBuilder let stage: (Int) -> Stage
@@ -427,8 +472,7 @@ struct EpisodeFeed18<Stage: View>: View {
     @State private var lastOffsetY: CGFloat = 0
     @State private var alignedOnce = false
     @State private var programmaticScrollUntil: Date = .distantPast
-    @State private var userScrollActive = false
-    @State private var syncedPageHeight: CGFloat = 0
+    @State private var syncedPageSize: CGSize = .zero
 
     init(
         count: Int,
@@ -436,7 +480,7 @@ struct EpisodeFeed18<Stage: View>: View {
         pageSize: CGSize,
         feed: FeedOffset,
         isScrollDisabled: Bool,
-        feedSettled: Binding<Bool>,
+        dragViewport: Binding<CGSize?>,
         onSelect: @escaping (Int) -> Void,
         onSettledCheck: @escaping () -> Void,
         @ViewBuilder stage: @escaping (Int) -> Stage
@@ -446,7 +490,7 @@ struct EpisodeFeed18<Stage: View>: View {
         self.pageSize = pageSize
         self.feed = feed
         self.isScrollDisabled = isScrollDisabled
-        self._feedSettled = feedSettled
+        self._dragViewport = dragViewport
         self.onSelect = onSelect
         self.onSettledCheck = onSettledCheck
         self.stage = stage
@@ -454,7 +498,19 @@ struct EpisodeFeed18<Stage: View>: View {
     }
 
     private var syncKey: String {
-        "\(current ?? -1)|\(count)|\(Int(pageSize.height.rounded()))"
+        // The iPad drawer changes only width. Re-enable paging at the current
+        // episode after a popover closes, even if no size changed.
+        "\(current ?? -1)|\(count)|\(pageSize.width)|\(pageSize.height)|\(isScrollDisabled)"
+    }
+
+    private var paging: Bool {
+        !isScrollDisabled && pageSize == syncedPageSize && dragViewport == pageSize
+    }
+
+    private func align(to y: CGFloat) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { position.scrollTo(y: y) }
     }
 
     var body: some View {
@@ -474,78 +530,70 @@ struct EpisodeFeed18<Stage: View>: View {
         .scrollIndicators(.hidden)
         .scrollPosition($position, anchor: .top)
         .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y }) { _, y in
+            guard y.isFinite else { return }
             lastOffsetY = y
-            if alignedOnce || !feedSettled {
-                feed.y = y
-            }
+            if paging { feed.y = y }
         }
-        .onScrollPhaseChange { oldPhase, phase in
-            let activelyDragging = phase == .interacting || phase == .decelerating
-            if oldPhase == .interacting || phase == .interacting || oldPhase == .decelerating || phase == .decelerating {
-                userScrollActive = true
+        .onScrollPhaseChange { _, phase in
+            // A delayed deceleration from the old layout cannot start a new gesture.
+            if phase == .interacting, !isScrollDisabled, alignedOnce, pageSize == syncedPageSize {
+                feed.y = lastOffsetY
+                dragViewport = pageSize
+                return
             }
-            // Only mark unsettled during genuine user drag/deceleration so a cancelled programmatic `scrollTo`
-            // animation can never strand `feedSettled = false` and push `videoLayer` off-screen into black.
-            let settled = !activelyDragging
-            feedSettled = settled
+            if phase == .decelerating, paging { return }
             if phase == .idle {
                 if let landed = EpisodeFeedSyncMath.shouldSelectOnSettle(
                     alignedOnce: alignedOnce,
-                    userInitiatedScroll: userScrollActive,
+                    userInitiatedScroll: paging,
                     now: Date(),
                     programmaticScrollUntil: programmaticScrollUntil,
                     pageHeight: pageH,
-                    syncedPageHeight: syncedPageHeight,
+                    syncedPageHeight: syncedPageSize.height,
                     count: count,
                     lastOffsetY: lastOffsetY,
                     current: current
                 ) {
                     onSelect(landed)
                 }
-                userScrollActive = false
-                onSettledCheck()
             }
-        }
-        .onChange(of: isScrollDisabled) { _, disabled in
-            if disabled {
-                userScrollActive = false
-                feedSettled = true
-            }
+            dragViewport = nil
+            onSettledCheck()
         }
         .onChange(of: position.viewID(type: Int.self)) { _, newID in
-            guard alignedOnce, userScrollActive, abs(pageH - syncedPageHeight) <= 1,
-                  Date() >= programmaticScrollUntil, !feedSettled, let newID, newID != current else { return }
+            guard alignedOnce, paging, Date() >= programmaticScrollUntil,
+                  let newID, newID != current else { return }
             onSelect(newID)
         }
         .task(id: syncKey) {
-            guard let target = current, count > 0, pageSize.height > 1 else { return }
-            userScrollActive = false
-            syncedPageHeight = pageH
+            guard !Task.isCancelled else { return }
+            dragViewport = nil
+            onSettledCheck()
+            guard let target = current, count > 0, pageSize.width > 1, pageSize.height > 1 else { return }
+            syncedPageSize = pageSize
             let expectedY = CGFloat(target) * pageH
             feed.y = expectedY
-            if abs(lastOffsetY - expectedY) > 2 || position.viewID(type: Int.self) != target {
+            if abs(lastOffsetY - expectedY) > 2 || (!alignedOnce && position.viewID(type: Int.self) != target) {
                 programmaticScrollUntil = Date().addingTimeInterval(0.45)
-                position.scrollTo(y: expectedY)
+                align(to: expectedY)
                 for delayMs in [16, 60, 140] {
                     try? await Task.sleep(for: .milliseconds(delayMs))
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, !paging else { return }
                     if abs(lastOffsetY - expectedY) > 2 {
                         programmaticScrollUntil = Date().addingTimeInterval(0.35)
-                        position.scrollTo(y: expectedY)
+                        align(to: expectedY)
                     } else {
                         break
                     }
                 }
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled, !paging {
                 feed.y = expectedY
-                syncedPageHeight = pageH
                 alignedOnce = true
-                feedSettled = true
             }
         }
         .accessibilityIdentifier("player.feed")
-        .accessibilityValue(feedSettled ? "idle" : "scrolling")
+        .accessibilityValue(paging ? "scrolling" : "idle")
         .scrollDisabled(isScrollDisabled)
     }
 }

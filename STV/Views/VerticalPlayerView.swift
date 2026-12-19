@@ -111,7 +111,7 @@ struct PlayerScreen: View {
     /// Video aspect (w/h): the item's presentation size once known, else a guess from the series.
     private var aspect: CGFloat {
         if co.videoSize.width > 0, co.videoSize.height > 0 { return co.videoSize.width / co.videoSize.height }
-        return series.orientation == "portrait" || (!series.source.isLongVideo && series.orientation != "landscape") ? 9.0 / 16 : 16.0 / 9
+        return co.prefersPortraitVideo ? 9.0 / 16 : 16.0 / 9
     }
     private var isPortraitVideo: Bool { aspect < 1.0 }
 
@@ -150,6 +150,7 @@ struct PlayerScreen: View {
                 let clampMaxY = max(clampMinY, full.height - safeBottom - 20)
                 let area = videoArea(full)
                 let rect = videoRect(area)
+                let paging = !pageGesturesDisabled && dragViewport == full
                 ZStack(alignment: .topLeading) {
                     Color.black
                     // Ambient Glass Stage: soft dimmed poster halo behind 9:16 portrait dramas on landscape iPad.
@@ -168,14 +169,15 @@ struct PlayerScreen: View {
                             .allowsHitTesting(false)
                     }
                     // A single in-window layer remains the PiP source across paging, rotation and buffering.
-                    FeedDrift(feed: feed, index: co.current ?? 0, page: full.height, active: !feedSettled) {
+                    FeedDrift(feed: feed, index: co.current ?? 0, page: full.height, active: paging) {
                         videoLayer.frame(width: area.width, height: area.height)
                     }
                     .offset(x: area.minX, y: area.minY)
+                    .transaction { $0.animation = nil }
                     .allowsHitTesting(false)
-                    if let held = co.heldFrame {
+                    if let held = co.heldFrame, paging || revealedIndex != co.current {
                         // Previous episode's last frame, riding with the swipe until the next one is on screen.
-                        FeedDrift(feed: feed, index: held.index, page: full.height, active: !feedSettled) {
+                        FeedDrift(feed: feed, index: held.index, page: full.height, active: paging) {
                             Image(uiImage: held.image).resizable().frame(width: area.width, height: area.height)
                         }
                         .offset(x: area.minX, y: area.minY)
@@ -324,6 +326,7 @@ struct PlayerScreen: View {
                     }
                 }
                 .frame(width: full.width, height: full.height)
+                .compatOnChange(of: full) { _ in endPageDrag() }
             }
             // GeometryReader can receive an unspecified width from the iPad drawer HStack.
             // Keep the player viewport at the available width when the drawer is absent.
@@ -495,7 +498,14 @@ struct PlayerScreen: View {
             }
         }
         
-        .compatOnChange(of: landscape) { l in if !l { locked = false }; panel = nil }
+        .compatOnChange(of: pageGesturesDisabled) { disabled in
+            if disabled { endPageDrag() }
+        }
+        .compatOnChange(of: landscape) { l in
+            endPageDrag()
+            if !l { locked = false }
+            panel = nil
+        }
         .sheet(item: $verifyTarget) { t in SiteVerifySheet(target: t) { if let c = co.current { co.activate(c) } } }
         .stvLocalColorScheme(.dark)
     }
@@ -568,9 +578,23 @@ struct PlayerScreen: View {
 
     // MARK: Episode feed
 
+    /// Only a drag started in the current viewport can move the shared surface.
+    /// Rotation and an interrupted gesture need not deliver an end callback.
+    @State private var dragViewport: CGSize?
+    @GestureState private var legacyDragActive = false
+    private var pageGesturesDisabled: Bool {
+        locked || speedMode || scrubbing || co.pipActive || panel != nil || adjuster.hud != nil
+    }
+
+    private func endPageDrag() {
+        if dragViewport != nil { dragViewport = nil }
+        releaseHeldIfSettled()
+    }
+
     @ViewBuilder
     private func episodeFeed(_ full: CGSize, isLandscape: Bool) -> some View {
-        let isScrollDisabled = locked || speedMode || scrubbing || co.pipActive || panel != nil || adjuster.hud != nil
+        let isScrollDisabled = pageGesturesDisabled
+        let paging = !isScrollDisabled && dragViewport == full
         if #available(iOS 18.0, *) {
             EpisodeFeed18(
                 count: co.episodes.count,
@@ -578,11 +602,11 @@ struct PlayerScreen: View {
                 pageSize: full,
                 feed: feed,
                 isScrollDisabled: isScrollDisabled,
-                feedSettled: $feedSettled,
+                dragViewport: $dragViewport,
                 onSelect: { co.select($0) },
                 onSettledCheck: { releaseHeldIfSettled() }
             ) { i in
-                stage(i, isLandscape: isLandscape)
+                stage(i, isLandscape: isLandscape, paging: paging)
             }
             .compatOnChange(of: co.readyIndex) { releaseHeldIfSettled() }
         } else {
@@ -590,22 +614,23 @@ struct PlayerScreen: View {
                 let pageH = max(1, geo.size.height)
                 ZStack {
                     if let cur = co.current, co.episodes.indices.contains(cur) {
-                        stage(cur, isLandscape: isLandscape)
+                        stage(cur, isLandscape: isLandscape, paging: paging)
                             .frame(width: geo.size.width, height: pageH)
                     }
                 }
                 .contentShape(Rectangle())
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 24)
+                        .updating($legacyDragActive) { _, active, _ in active = true }
                         .onChanged { val in
                             guard !isScrollDisabled,
                                   PlayerAdjuster.zone(x: val.startLocation.x, width: geo.size.width, landscape: isLandscape, edge: edgeBackWidth) == nil,
                                   abs(val.translation.height) > abs(val.translation.width) else { return }
-                            feedSettled = false
+                            if dragViewport != full { dragViewport = full }
                             feed.y = CGFloat(co.current ?? 0) * pageH - val.translation.height
                         }
                         .onEnded { val in
-                            guard !isScrollDisabled else { return }
+                            guard !isScrollDisabled, dragViewport == full else { endPageDrag(); return }
                             let cur = co.current ?? 0
                             let threshold = min(90, pageH * 0.18)
                             var next = cur
@@ -618,15 +643,17 @@ struct PlayerScreen: View {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                                 feed.y = CGFloat(next) * pageH
                             }
-                            feedSettled = true
-                            releaseHeldIfSettled()
+                            endPageDrag()
                         }
                 )
                 .onAppear {
                     if let cur = co.current { feed.y = CGFloat(cur) * pageH }
                 }
+                .compatOnChange(of: legacyDragActive) { active in
+                    if !active { endPageDrag() }
+                }
                 .compatOnChange(of: pageH) { h in
-                    if let cur = co.current, feedSettled { feed.y = CGFloat(cur) * h }
+                    if let cur = co.current { feed.y = CGFloat(cur) * h }
                 }
                 .compatOnChange(of: co.current) { new in
                     if let new {
@@ -638,7 +665,7 @@ struct PlayerScreen: View {
                 }
                 .compatOnChange(of: co.readyIndex) { releaseHeldIfSettled() }
                 .accessibilityIdentifier("player.feed")
-                .accessibilityValue(feedSettled ? "idle" : "scrolling")
+                .accessibilityValue(paging ? "scrolling" : "idle")
             }
         }
     }
@@ -695,10 +722,9 @@ struct PlayerScreen: View {
 
     /// Drop the previous episode's still once the new one has rendered frame 0 and the page has stopped moving.
     private func releaseHeldIfSettled() {
-        guard co.heldFrame != nil, let r = revealedIndex, r == co.current, feedSettled else { return }
+        guard co.heldFrame != nil, let r = revealedIndex, r == co.current, dragViewport == nil else { return }
         co.releaseHeldFrame()
     }
-    @State private var feedSettled = true
     @State private var showLoadingSpinner = false
     /// True while the current episode is resolving, waiting for its real first frame, or rebuffering mid-playback.
     private var currentIsLoadingOrBuffering: Bool {
@@ -731,9 +757,11 @@ struct PlayerScreen: View {
         return false
     }
 
-    private func stage(_ i: Int, isLandscape: Bool) -> some View {
+    private func stage(_ i: Int, isLandscape: Bool, paging: Bool) -> some View {
         ZStack {
-            if revealedIndex != i {
+            // A recycled adjacent page may briefly occupy the viewport as the scroll view
+            // realigns. Never let its opaque first-frame cover obscure a settled video.
+            if revealedIndex != i, i == co.current || paging {
                 if let frame = co.firstFrames[i], co.errors[i] == nil {
                     // Douyin-style: show the pre-decoded first video frame of episode `i` while swiping in
                     // and during the ~90 ms render handoff, so switching never flashes a poster cover or black.
@@ -744,7 +772,7 @@ struct PlayerScreen: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                         .allowsHitTesting(false)
-                } else if (i == co.heldFrame?.index || i == co.current || feedSettled) && co.errors[i] == nil {
+                } else if (i == co.heldFrame?.index || i == co.current) && co.errors[i] == nil {
                     // When settled, never paint an opaque black sheet over the live video surface even if
                     // iOS ScrollPosition briefly lags behind an auto-next episode index.
                     Color.clear

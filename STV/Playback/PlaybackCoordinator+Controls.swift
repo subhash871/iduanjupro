@@ -317,7 +317,7 @@ extension PlaybackCoordinator {
         let sampleInterval = timer?.timeInterval ?? 0.25
         // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface
         // lost its compositor or video track, rebuild the surface in-place first, then failover at the same timestamp.
-        if hasFirstFrame, !stopped, !waiting, !pipActive, !backgrounded, !restoringPiP, openedContainer != .audio, t > 0.5,
+        if hasFirstFrame, !stopped, !waiting, !inFlightSeek, !pipActive, !backgrounded, !restoringPiP, openedContainer != .audio, t > 0.5,
            !engine.isVideoSurfaceHealthy {
             blackScreenSeconds += sampleInterval
             if !surfaceRecoveryAttempted, blackScreenSeconds >= 1.5 {

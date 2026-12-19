@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 /// 1.4b10 player v3 (design v3): 7 bottom icons + glass popovers; 1.4b9: portrait by default (even for landscape video), landscape only via rotation or the 横屏 button;
 /// new progress bar (drag to seek). Plays a local test-pattern MP4 (ffmpeg testsrc) — no network, no real content.
@@ -67,6 +68,68 @@ final class PlayerUITests: XCTestCase {
         XCTAssertTrue(waitOrientation(landscape: true), "device rotation not followed")
         XCUIDevice.shared.orientation = .portrait
         XCTAssertTrue(waitOrientation(landscape: false), "rotating back did not exit landscape")
+    }
+
+    // The local fixture has saturated color bars at the center in both orientations.
+    // A running clock, a non-empty layer and visible controls can all coexist with a black picture.
+    private func assertVisibleBars(_ checkpoint: String, file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(4)
+        var consecutive = 0
+        repeat {
+            let screenshot = XCUIScreen.main.screenshot()
+            if let image = screenshot.image.cgImage,
+               let bitmap = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+               let bytes = bitmap.data?.assumingMemoryBound(to: UInt8.self) {
+                bitmap.draw(image, in: CGRect(x: 0, y: 0, width: 32, height: 32))
+                var vivid = 0
+                for y in 13...18 {
+                    for x in 13...18 {
+                        let p = (y * 32 + x) * 4
+                        let r = bytes[p], g = bytes[p + 1], b = bytes[p + 2]
+                        if max(r, g, b) - min(r, g, b) > 70 { vivid += 1 }
+                    }
+                }
+                consecutive = vivid >= 10 ? consecutive + 1 : 0
+                if consecutive == 2 { return }
+            }
+            Thread.sleep(forTimeInterval: 0.35)
+        } while Date() < deadline
+        let evidence = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        evidence.name = checkpoint
+        evidence.lifetime = .keepAlways
+        add(evidence)
+        XCTFail("No visible test pattern after \(checkpoint)", file: file, line: line)
+    }
+
+    func testVideoRemainsVisibleAfterFullscreenDrawerAndRotation() {
+        defer { XCUIDevice.shared.orientation = .portrait }
+        for engine in ["avplayer", "mpv"] {
+            launch(["STV_ENGINE": engine, "STV_KEEP_CHROME": "1", "STV_FX_EPISODES": "4",
+                    "STV_FX_START": "2", "STV_FILL": "0"])
+            XCTAssertTrue(el("player.fullscreen").waitForExistence(timeout: 20))
+            assertVisibleBars("\(engine) portrait")
+            el("player.fullscreen").tap()
+            XCTAssertTrue(waitOrientation(landscape: true))
+            assertVisibleBars("\(engine) fullscreen")
+            el("player.episodes").tap()
+            XCTAssertTrue(el("player.popover.episodes").waitForExistence(timeout: 4))
+            scrimTap(landscape: true)
+            XCTAssertTrue(popoverGone("player.popover.episodes"))
+            assertVisibleBars("\(engine) dismiss episodes")
+            assertEpisode(3)
+            el("player.exitFullscreen").tap()
+            XCTAssertTrue(waitOrientation(landscape: false))
+            assertVisibleBars("\(engine) leave fullscreen")
+            XCUIDevice.shared.orientation = .landscapeLeft
+            XCTAssertTrue(waitOrientation(landscape: true))
+            assertVisibleBars("\(engine) device rotation")
+            assertEpisode(3)
+            XCUIDevice.shared.orientation = .portrait
+            XCTAssertTrue(waitOrientation(landscape: false))
+            app.terminate()
+        }
     }
 
     /// An audio interruption that never sends `.ended` (another app took audio / PiP interrupted): one tap on ▶ must resume.

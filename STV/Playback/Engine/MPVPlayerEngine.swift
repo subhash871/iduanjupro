@@ -1,18 +1,64 @@
 import AVFoundation
 import AVKit
 import Libmpv
+import Metal
 import QuartzCore
 import UIKit
+
+/// The render thread acquires drawables, but only a Metal presentation confirms that the
+/// new viewport actually got a frame. Ask for a receipt on resize, not on every frame.
+final class MPVFrameMonitor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requested: UInt64 = 0
+    private var confirmed: UInt64 = 0
+    private var requestedAt: CFTimeInterval = 0
+
+    func request(at time: CFTimeInterval = CACurrentMediaTime()) {
+        lock.withLock {
+            requested &+= 1
+            requestedAt = time
+        }
+    }
+
+    var pending: UInt64? { lock.withLock { requested == confirmed ? nil : requested } }
+
+    func confirm(_ revision: UInt64) {
+        lock.withLock { confirmed = max(confirmed, revision) }
+    }
+
+    func isStale(at time: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        // Only enforce the deadline on a display that has already reported a presentation.
+        lock.withLock { confirmed > 0 && requested != confirmed && time - requestedAt > 1 }
+    }
+}
 
 /// Metal-backed video host for libmpv (`vo=gpu-next` + `gpu-api=vulkan` via MoltenVK).
 /// Enables EDR/HDR output so libplacebo + libdovi can drive Dolby Vision and HDR10 natively on iOS 16+.
 final class MPVMetalLayer: CAMetalLayer {
-    // MoltenVK needs a transient 1?1 drawable to flush unpresented swapchain images.
+    let frames = MPVFrameMonitor()
+
+    override func nextDrawable() -> (any CAMetalDrawable)? {
+        let revision = frames.pending
+        let drawable = super.nextDrawable()
+        if let drawable, let revision {
+            drawable.addPresentedHandler { [frames] presented in
+                if presented.presentedTime > 0 { frames.confirm(revision) }
+            }
+        }
+        return drawable
+    }
+
     override var drawableSize: CGSize {
         get { super.drawableSize }
         set {
-            guard newValue.width > 0, newValue.height > 0 else { return }
+            guard newValue.width.isFinite, newValue.height.isFinite,
+                  newValue.width > 0, newValue.height > 0 else { return }
+            // MoltenVK 1.4.2 must actually set 1x1 to flush outstanding presentations at teardown.
+            // Restore the real extent afterwards: MPVKit reads it when creating the next output.
+            let flushing = newValue.width == 1 && newValue.height == 1
+            let previous = flushing ? super.drawableSize : .zero
             super.drawableSize = newValue
+            if flushing, previous.width > 1, previous.height > 1 { super.drawableSize = previous }
         }
     }
 
@@ -27,47 +73,96 @@ final class MPVMetalLayer: CAMetalLayer {
 }
 
 final class MPVMetalView: UIView {
-    override class var layerClass: AnyClass { MPVMetalLayer.self }
-
-    var metalLayer: MPVMetalLayer { layer as! MPVMetalLayer }
-    var onResize: (() -> Void)?
-    private var reportedDrawableSize = CGSize.zero
-    var hasValidDrawableSize: Bool { reportedDrawableSize.width > 1 && reportedDrawableSize.height > 1 }
-    var currentDrawableSize: CGSize { reportedDrawableSize }
+    // MPVKit's MoltenVK backend reads drawableSize only in moltenvk_reconfig. Keep its
+    // pixel grid stable for the file and transform the sublayer inside a clipped UIView.
+    // UIKit can now resize the viewport even while decoding is paused.
+    let metalLayer = MPVMetalLayer()
+    private var videoSize = CGSize.zero
+    private var fill = false
+    private var lastViewport = CGSize.zero
+    private(set) var currentDrawableSize = CGSize.zero
+    var hasValidDrawableSize: Bool {
+        let actual = metalLayer.drawableSize
+        return actual.width > 1 && actual.height > 1 && actual == currentDrawableSize
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
         isUserInteractionEnabled = false
-        contentMode = .scaleAspectFit
-        metalLayer.contentsScale = min(UIScreen.main.scale, 2.0)
-        metalLayer.contentsGravity = .resizeAspect
+        clipsToBounds = true
+        layer.addSublayer(metalLayer)
         metalLayer.wantsExtendedDynamicRangeContent = false
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func setFill(_ fill: Bool) {
+    func prepareCanvas(for hint: CGSize) {
+        let screen = window?.screen ?? UIScreen.main
+        let scale = min(screen.scale, 2)
+        let short = min(screen.bounds.width, screen.bounds.height)
+        let long = max(screen.bounds.width, screen.bounds.height)
+        let portrait = hint.width < hint.height
+        let size = CGSize(width: ((portrait ? short : long) * scale).rounded(),
+                          height: ((portrait ? long : short) * scale).rounded())
+        guard size.width > 1, size.height > 1 else { return }
+        currentDrawableSize = size
+        videoSize = hint
+        lastViewport = .zero
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        contentMode = fill ? .scaleAspectFill : .scaleAspectFit
-        metalLayer.contentsGravity = fill ? .resizeAspectFill : .resizeAspect
+        metalLayer.contentsScale = scale
+        metalLayer.bounds = CGRect(x: 0, y: 0, width: size.width / scale, height: size.height / scale)
+        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
         CATransaction.commit()
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    func setFill(_ fill: Bool) {
+        guard fill != self.fill else { return }
+        self.fill = fill
+        setNeedsLayout()
+    }
+
+    func setVideoSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0, size != videoSize else { return }
+        videoSize = size
+        setNeedsLayout()
+    }
+
+    // mpv fits the whole picture inside its canvas, possibly adding black margins.
+    // Scale that picture uniformly, not the already letterboxed canvas.
+    static func displayScale(video: CGSize, canvas: CGSize, viewport: CGSize, fill: Bool) -> CGFloat? {
+        guard video.width > 0, video.height > 0, canvas.width > 1, canvas.height > 1,
+              viewport.width > 1, viewport.height > 1 else { return nil }
+        let source = min(canvas.width / video.width, canvas.height / video.height)
+        let x = viewport.width / video.width, y = viewport.height / video.height
+        let scale = (fill ? max(x, y) : min(x, y)) / source
+        return scale.isFinite && scale > 0 ? scale : nil
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            lastViewport = .zero
+            setNeedsLayout()
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = min(window?.screen.scale ?? UIScreen.main.scale, 2.0)
-        let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
-        guard size.width > 1, size.height > 1 else { return }
+        guard let zoom = Self.displayScale(video: videoSize, canvas: metalLayer.bounds.size,
+                                           viewport: bounds.size, fill: fill) else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = size
+        metalLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        metalLayer.setAffineTransform(CGAffineTransform(scaleX: zoom, y: zoom))
         CATransaction.commit()
-        guard size != reportedDrawableSize else { return }
-        reportedDrawableSize = size
-        onResize?()
+        if window != nil, bounds.size != lastViewport {
+            lastViewport = bounds.size
+            metalLayer.frames.request()
+        }
     }
 }
 
@@ -93,10 +188,7 @@ final class MPVMetalView: UIView {
     private var generation = 0
     private var loadContinuation: CheckedContinuation<Void, Error>?
     private var lastURL: URL?
-    private var refitTask: Task<Void, Never>?
-    private var pendingVideoRefit = false
-    private var voNeedsInitialRefit = true
-    private var refitMaskUntil: CFTimeInterval = 0
+    private let prefersPortraitVideo: Bool
     private let videoQueue = DispatchQueue(label: "stv.mpv.video", qos: .userInitiated)
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var suspendedForBackground = false
@@ -170,7 +262,8 @@ final class MPVMetalView: UIView {
         }
     }
 
-    init() throws {
+    init(prefersPortraitVideo: Bool = false) throws {
+        self.prefersPortraitVideo = prefersPortraitVideo
         guard let handle = mpv_create() else { throw Failure.initFailed }
         mpv = handle
         configureOptions(handle)
@@ -181,18 +274,6 @@ final class MPVMetalView: UIView {
             throw Failure.engine("mpv_initialize 失败 (\(status))")
         }
         observeCoreProperties(handle)
-        hostView.onResize = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.mounted {
-                    self.refreshSuperResolution()
-                    self.voNeedsInitialRefit = false
-                    self.scheduleVideoRefit()
-                } else {
-                    self.pendingVideoRefit = true
-                }
-            }
-        }
         observeAppLifecycle()
         startEventLoop()
     }
@@ -203,7 +284,6 @@ final class MPVMetalView: UIView {
             $0.srRevision &+= 1
         }
         splitTask?.cancel()
-        refitTask?.cancel()
         lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
         if let handle = mpv {
             mpv = nil
@@ -232,9 +312,6 @@ final class MPVMetalView: UIView {
         }
         resetSuperResolution()
         generation += 1
-        hostView.onResize = nil
-        refitTask?.cancel()
-        refitTask = nil
         suspendedForBackground = false
         resumeAfterBackground = false
         mounted = false
@@ -310,7 +387,6 @@ final class MPVMetalView: UIView {
 
     private func handleDidEnterBackground() {
         guard !shuttingDown, !suspendedForBackground, let handle = mpv else { return }
-        refitTask?.cancel()
         suspendedForBackground = true
         state.write { $0.backgroundSuspended = true }
         resetSuperResolution()
@@ -372,6 +448,9 @@ final class MPVMetalView: UIView {
         setOpt("vo", "gpu-next")
         setOpt("gpu-api", "vulkan")
         setOpt("gpu-context", "moltenvk")
+        // MPVMetalView applies fit/fill exactly once to the complete, uncropped image.
+        setOpt("keepaspect", "yes")
+        setOpt("panscan", "0")
         setOpt("hwdec", "videotoolbox")
         setOpt("hwdec-codecs", "all")
         // Enable native HDR / Dolby Vision colorspace hint (libdovi parses Profile 5/7/8 RPU).
@@ -519,7 +598,11 @@ final class MPVMetalView: UIView {
                     } else if prop.format == MPV_FORMAT_INT64, let p = prop.data {
                         let val = p.assumingMemoryBound(to: Int64.self).pointee
                         if Self.storeVideoDimension(tag, val, in: state) {
-                            Task { @MainActor [weak self] in self?.refreshSuperResolution() }
+                            Task { @MainActor [weak self] in
+                                guard let self, !self.shuttingDown, self.state.read({ $0.accepting }) else { return }
+                                self.hostView.setVideoSize(self.cachedSize)
+                                self.refreshSuperResolution()
+                            }
                         } else if tag == 9 || tag == 10 {
                             Task { @MainActor [weak self] in self?.handleTrackProp(tag, val) }
                         }
@@ -542,6 +625,7 @@ final class MPVMetalView: UIView {
         // before the first video frame is actually decoded and output (core-idle -> false / PLAYBACK_RESTART).
         refreshTrackLists()
         refreshHDR()
+        hostView.setVideoSize(cachedSize)
         refreshSuperResolution()
         if let cont = loadContinuation {
             loadContinuation = nil
@@ -715,7 +799,13 @@ final class MPVMetalView: UIView {
         let gen = generation
         mounted = false
         resetSuperResolution()
-        refitMaskUntil = 0
+        let hint: CGSize
+        if let w = stream?.width, let h = stream?.height, w > 0, h > 0 {
+            hint = CGSize(width: w, height: h)
+        } else {
+            hint = prefersPortraitVideo ? CGSize(width: 9, height: 16) : CGSize(width: 16, height: 9)
+        }
+        hostView.prepareCanvas(for: hint)
         state.write { v in
             v.pausedForCache = false
             v.coreIdle = true
@@ -800,14 +890,6 @@ final class MPVMetalView: UIView {
         guard generation == gen else { throw CancellationError() }
         mounted = true
         refreshTrackLists()
-        if pendingVideoRefit || (voNeedsInitialRefit && hostView.hasValidDrawableSize) {
-            voNeedsInitialRefit = false
-            if drawableNeedsRefit() {
-                scheduleVideoRefit()
-            } else {
-                pendingVideoRefit = false
-            }
-        }
     }
 
     @discardableResult private func command(_ args: [String]) -> Int32 {
@@ -873,8 +955,6 @@ final class MPVMetalView: UIView {
     func stop() {
         generation += 1
         resetSuperResolution()
-        refitTask?.cancel()
-        refitMaskUntil = 0
         let wasSuspended = suspendedForBackground
         suspendedForBackground = false
         resumeAfterBackground = false
@@ -899,75 +979,35 @@ final class MPVMetalView: UIView {
         }
     }
 
-    private func drawableNeedsRefit() -> Bool {
-        let target = hostView.currentDrawableSize
-        guard target.width > 1, target.height > 1 else { return false }
-        let osd = state.read { $0.outputSize }
-        guard osd.width > 0, osd.height > 0 else { return true }
-        return abs(osd.width - target.width) > 2 || abs(osd.height - target.height) > 2
-    }
-
-    /// MPVKit's MoltenVK context reads the Metal drawable size when the video output is built.
-    /// A rotation changes the layer but does not send MPV a resize event. Keep `contentsGravity`
-    /// centred during the rotation animation, then quickly rebuild the VO once the layout settles,
-    /// preserving the active `vid` track and guarding against teardown races.
-    private func scheduleVideoRefit() {
-        guard !suspendedForBackground else { return }
-        guard mounted else {
-            pendingVideoRefit = true
-            return
-        }
-        pendingVideoRefit = false
-        refitTask?.cancel()
-        refitTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            guard !Task.isCancelled, let self, !self.shuttingDown, !self.suspendedForBackground else { return }
-            guard self.mounted else {
-                self.pendingVideoRefit = true
-                return
-            }
-            guard self.drawableNeedsRefit() else { return }
-            guard let handle = self.mpv else { return }
-            let wasPlaying = self.state.read { $0.playbackStarted && !$0.paused && !$0.pausedForCache }
-            if wasPlaying {
-                self.refitMaskUntil = CACurrentMediaTime() + 1.2
-            }
-            let activeVid = self.state.read { $0.vidTrack }
-            self.videoQueue.async { [weak self] in
-                guard let self, !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
-                _ = mpv_set_property_string(handle, "vid", "no")
-                guard !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
-                _ = mpv_set_property_string(handle, "vid", activeVid == "no" ? "auto" : activeVid)
-            }
-        }
-    }
-
     var isVideoSurfaceHealthy: Bool {
         guard !suspendedForBackground, mounted, hostView.window != nil else { return true }
-        let active = state.read { v in
-            v.accepting && v.playbackStarted && !v.paused && !v.pausedForCache && !v.coreIdle && !v.eofReached
-        }
-        guard active else { return true }
-        if state.read({ $0.vidTrack }) == "no" { return false }
-        if cachedSize.width <= 0 || !hostView.hasValidDrawableSize { return false }
-        return true
+        let v = state.read { $0 }
+        guard v.accepting, v.playbackStarted, !v.paused, !v.pausedForCache, !v.coreIdle,
+              !v.seeking, !v.eofReached else { return true }
+        guard v.vidTrack != "no", v.size.width > 0, v.size.height > 0,
+              !hostView.isHidden, hostView.alpha > 0.01, !hostView.bounds.isEmpty,
+              hostView.metalLayer.superlayer === hostView.layer, hostView.hasValidDrawableSize else { return false }
+        if v.outputSize.width == 1 || v.outputSize.height == 1 { return false }
+        return !hostView.metalLayer.frames.isStale()
     }
 
     func recoverVideoSurface() {
         guard !shuttingDown, !suspendedForBackground, mounted, let handle = mpv else { return }
         hostView.isHidden = false
         hostView.alpha = 1
+        if !hostView.hasValidDrawableSize { hostView.metalLayer.drawableSize = hostView.currentDrawableSize }
         hostView.setNeedsLayout()
         hostView.layoutIfNeeded()
-        refitMaskUntil = CACurrentMediaTime() + 1.2
-        let seekPos: Double? = cachedDuration > 0 ? max(0, cachedTime) : nil
-        videoQueue.async { [weak self] in
-            guard let self, !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
-            _ = mpv_set_property_string(handle, "vid", "no")
-            guard !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
-            _ = mpv_set_property_string(handle, "vid", "auto")
-            if let seekPos {
-                Self.runCommand(handle, ["seek", String(format: "%.3f", seekPos), "absolute+exact"])
+        let state = self.state
+        let entryID = state.read { $0.activeEntryID }
+        videoQueue.async {
+            let v = state.read { $0 }
+            guard !v.shuttingDown, !v.backgroundSuspended, v.accepting, v.activeEntryID == entryID else { return }
+            if v.vidTrack == "no" {
+                _ = mpv_set_property_string(handle, "vid", "auto")
+            } else if v.duration > 0, !v.seeking {
+                // Only the loss watchdog may request a fresh frame. Never disable a working track.
+                Self.runCommand(handle, ["seek", "0", "relative+exact"])
             }
         }
     }
@@ -986,11 +1026,9 @@ final class MPVMetalView: UIView {
         return state.read { $0.seeking && (now - $0.seekStartedAt < 8.0) }
     }
     var isWaiting: Bool {
-        let masked = CACurrentMediaTime() < refitMaskUntil
-        return state.read { v in
+        state.read { v in
             if v.paused || v.eofReached { return false }
             if v.pausedForCache { return true }
-            if masked && v.playbackStarted { return false }
             return v.coreIdle || !v.playbackStarted
         }
     }
@@ -1023,14 +1061,6 @@ final class MPVMetalView: UIView {
             guard fill != oldValue else { return }
             hostView.setFill(fill)
             refreshSuperResolution()
-            guard !shuttingDown, let handle = mpv else { return }
-            let state = self.state
-            let fill = self.fill
-            videoQueue.async {
-                guard !state.read({ $0.shuttingDown }) else { return }
-                var panscan: Double = fill ? 1.0 : 0.0
-                _ = mpv_set_property(handle, "panscan", MPV_FORMAT_DOUBLE, &panscan)
-            }
         }
     }
 

@@ -15,6 +15,13 @@ import UIKit
     final class Surface: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+
+        // The item can remain ready while a transition has left its actual video rectangle empty.
+        var displaysVideo: Bool {
+            let rect = playerLayer.videoRect
+            return !isHidden && alpha > 0.01 && !bounds.isEmpty && playerLayer.isReadyForDisplay
+                && !rect.isEmpty && rect.intersects(bounds)
+        }
     }
 
     let player: AVPlayer = {
@@ -68,7 +75,7 @@ import UIKit
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.recoverVideoSurface() }
+            MainActor.assumeIsolated { self?.repairVideoSurface(forceRebind: true) }
         }
     }
 
@@ -319,7 +326,7 @@ import UIKit
         guard player.timeControlStatus == .playing else { return false }
         if expectsVideo, item.presentationSize.width <= 0 { return false }
         if requiresVisibleVideoFrame {
-            return view.playerLayer.isReadyForDisplay && item.presentationSize.width > 0
+            return view.displaysVideo
         }
         if currentTime > loadedStart + 0.05 { return true }
         return view.playerLayer.isReadyForDisplay && (!expectsVideo || item.presentationSize.width > 0)
@@ -348,13 +355,21 @@ import UIKit
         guard let item = player.currentItem, item.status == .readyToPlay, player.timeControlStatus == .playing else { return true }
         if view.playerLayer.player !== player { return false }
         if item.presentationSize.width <= 0 { return false }
-        if view.window != nil && (view.isHidden || view.alpha < 0.01 || !view.playerLayer.isReadyForDisplay) { return false }
+        if view.window != nil && !view.displaysVideo { return false }
         return true
     }
     func recoverVideoSurface() {
+        repairVideoSurface(forceRebind: false)
+    }
+    private func repairVideoSurface(forceRebind: Bool) {
         guard player.currentItem != nil, !isPiPActive, pipController?.isPictureInPictureActive != true else { return }
         view.isHidden = false
         view.alpha = 1
+        view.superview?.setNeedsLayout()
+        view.superview?.layoutIfNeeded()
+        view.playerLayer.setNeedsLayout()
+        view.playerLayer.layoutIfNeeded()
+        if !forceRebind, view.playerLayer.player === player, view.displaysVideo { return }
         // Re-binding AVPlayerLayer.player forces CoreMedia's FigVideoLayer compositor to re-attach after
         // Control Center / background / PiP / media-server hiccups without disrupting audio playback.
         view.playerLayer.player = nil
